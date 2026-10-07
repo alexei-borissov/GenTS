@@ -48,6 +48,7 @@ class RealInfoProcessor:
             self.bits_to_shave = []
             self.natural_order = []
             self.permute_order = []
+            self.config = config_path
 
         else:
             # Use provided parameters (backward compatibility)
@@ -73,7 +74,7 @@ class RealInfoProcessor:
         except TypeError:
             return False
 
-    def get_natural_ordering(self, input_data, dataset):# -> np.ndarray:
+    def get_natural_ordering(self, input_data: np.ndarray, dataset, dims: np.ndarray):# -> np.ndarray:
         """
         Reorder the input data to longitude-major order. 
         
@@ -81,16 +82,24 @@ class RealInfoProcessor:
         :return: indices that would sort the data in longitude-major order
         """
 
-        lon = dataset.get_var_vals("lon")
-        lat = dataset.get_var_vals("lat")
-        lon_lat = zip(lon, lat)
-        self.natural_order = sorted(range(len(lon)), key=lambda i: (lon[i], lat[i]))
-        self.permute_order = [None] * len(self.natural_order)
-        for natural_index, original_index in enumerate(self.natural_order):
-            self.permute_order[original_index] = natural_index
+        if 'lon' in dims and 'lat' in dims:
+            n_lon = input_data.shape[dims.index('lon')]
+            n_lat = input_data.shape[dims.index('lat')]
+            self.natural_order = range(n_lon * n_lat)
+            self.permute_order = range(n_lon * n_lat)
+        elif 'lon' not in dims and 'lat' not in dims:
+            lon = dataset.get_var_vals("lon")
+            lat = dataset.get_var_vals("lat")
+            lon_lat = zip(lon, lat)
+            self.natural_order = sorted(range(len(lon)), key=lambda i: (lon[i], lat[i]))
+            self.permute_order = [None] * len(self.natural_order)
+            for natural_index, original_index in enumerate(self.natural_order):
+                self.permute_order[original_index] = natural_index
+        else:
+            raise ValueError("Invalid dimensions: either both 'lon' and 'lat' must be present, or neither should be.")
 
     
-    def shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
+    def shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Apply real information-based bit shaving to input data.
         
@@ -102,35 +111,46 @@ class RealInfoProcessor:
         :param variable: Name of the variable being processed
         :param dims: Dimensions of the input data
         :param timestep: Current timestep
-        :return: Shaved data array (or original data if shaving is disabled or data is non-float)
+        :return: Shaved data, per-level bits shaved, and per-level real
+            information for each bit position.
         """
 
         # If we're going to be shaving data it must be on a per-snapshot basis. 
         # Note: if parameter isn't passed, it is assumed a time-independent variable is passed in, hence no need to check.
         assert(time_chunk_size == 1) 
 
-        input_dtype = input_dataset.get_var_dtype(variable)
+        input_dtype = np.dtype(input_dataset.get_var_dtype(variable))
+        is_floating = np.issubdtype(input_dtype, np.floating)
 
         level_index = -1
-        if "lev" in dims:
-            level_index = dims.index("lev")
+        possible_level_names = ["lev", "zl", "zi"]
+        for level_name in possible_level_names:
+            if level_name in dims:
+                if level_index != -1:
+                    raise ValueError("Multiple level dimensions found.")
+                else:
+                    level_index = dims.index(level_name)
 
         result = np.zeros(np.shape(input_data), dtype=input_dtype)
 
-        if (len(self.natural_order) == 0):
-            self.get_natural_ordering(input_data, input_dataset)
-
+        #if (len(self.natural_order) == 0):
+        #    self.get_natural_ordering(input_data, input_dataset, dims)
+        
         n_levels = 1 # Default to 1 if no level dimension is present
         if level_index != -1:
             n_levels = input_data.shape[level_index]
-        if self.real_info_flag and self.is_float_type(input_dtype):
+        n_info_bits = input_dtype.itemsize * 8 if is_floating else 1
+        real_info_per_bit = np.zeros((n_levels, n_info_bits), dtype=np.float64)
+
+        if self.real_info_flag and is_floating:
             self.bits_to_shave = bits_shaved
+
             for i in range(n_levels):
                 reshape_dims = input_data.shape
                 idx = []
                 if level_index == -1:
                     flat_array = np.asarray(input_data).flatten()
-                    flat_array = flat_array[self.natural_order]
+                    #flat_array = flat_array[self.natural_order]
                 else:
                     # extract a flattened array of the i-th level.
                     idx = [slice(None)] * input_data.ndim
@@ -138,10 +158,12 @@ class RealInfoProcessor:
                     subarray = input_data[tuple(idx)]
                     reshape_dims = subarray.shape
                     flat_array = np.asarray(subarray).flatten()
-                    flat_array = flat_array[self.natural_order]
-                    
-                    result[tuple(idx)] = flat_array.reshape(reshape_dims)
+                    #flat_array = flat_array[self.natural_order]
 
+                real_info_per_bit[i] = real_info.bitwise_real_information(
+                    flat_array, len(flat_array), self.config
+                )
+                    
                 shave_tolerance = self.real_info_tol
 
                 if variable in self.real_info_per_variable:
@@ -150,9 +172,9 @@ class RealInfoProcessor:
                 if self.n_bits_to_shave_default == -1:
                     if timestep % self.real_info_eval_freq == 0:
                         if level_index == -1:
-                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[0])
+                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[0], self.config)
                         else:
-                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[i])
+                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[i], self.config)
                 else:
                     self.bits_to_shave[i] = self.n_bits_to_shave_default
                 # XXX: Hack, limit the number of bits to shave to 15
@@ -161,12 +183,14 @@ class RealInfoProcessor:
                 tmp_data = real_info.shave(flat_array, len(flat_array), self.bits_to_shave[i])
 
                 if level_index == -1:
-                    print(f"reshaping with level index -1, reshape dims {reshape_dims}, input_data shape {input_data.shape}")
-                    result = tmp_data[self.permute_order].reshape(reshape_dims)
-                    #result = tmp_data.reshape(reshape_dims)
+                    #result = tmp_data[self.permute_order].reshape(reshape_dims)
+                    result = tmp_data.reshape(reshape_dims)
                 else:
-                    print(f"reshaping with level index {level_index} reshape dims {reshape_dims}, tuple idx {tuple(idx)}")
-                    result[tuple(idx)] = tmp_data[self.permute_order].reshape(reshape_dims)
-            return result, np.asarray(self.bits_to_shave)
+                    # Write the shaved slice back into the corresponding level.
+                    # Replacing ``result`` here collapses the full 3D field down to
+                    # the last processed level, which breaks multi-level variables.
+                    #result[tuple(idx)] = tmp_data[self.permute_order].reshape(reshape_dims)
+                    result[tuple(idx)] = tmp_data.reshape(reshape_dims)
+            return result, np.asarray(self.bits_to_shave), real_info_per_bit
         else:
-            return input_data, [np.int32(0)]
+            return input_data, np.zeros(n_levels, dtype=np.int32), real_info_per_bit
