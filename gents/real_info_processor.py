@@ -11,8 +11,20 @@ from pathlib import Path
 from typing import Any, Optional
 
 # Add path to access the real_info module from real-information package
-sys.path.insert(1, str(Path(__file__).parent.parent.parent / 'real-information' / 'src'))
+sys.path.insert(1, str(Path(__file__).parent.parent.parent / 'install' / 'real-info'))
 import real_info
+
+def prod(iterable):
+    """
+    Compute the product of elements in an iterable.
+    
+    :param iterable: An iterable of numbers
+    :return: The product of the numbers
+    """
+    result = 1
+    for x in iterable:
+        result *= x
+    return result
 
 
 class RealInfoProcessor:
@@ -44,16 +56,20 @@ class RealInfoProcessor:
                     var_tol = var.get("real_info", self.real_info_tol)
                     self.real_info_per_variable[var_name] = var_tol
             self.real_info_eval_freq = config.get('real_info_eval_freq', 1)
+            self.use_natural_ordering = config.get('use_natural_ordering', True)
             self.n_bits_to_shave_default = n_bits_to_shave
             self.bits_to_shave = []
             self.natural_order = []
             self.permute_order = []
-            self.config = config_path
+            # remember config path for passing to underlying real-info C library
+            self.real_info_config_path = config_path
 
         else:
             # Use provided parameters (backward compatibility)
             self.real_info_flag = False
             self.real_info_tol =  0.99
+            self.use_natural_ordering = True
+            self.real_info_config_path = None
     
     @staticmethod
     def is_float_type(x: Any) -> bool:
@@ -133,8 +149,8 @@ class RealInfoProcessor:
 
         result = np.zeros(np.shape(input_data), dtype=input_dtype)
 
-        #if (len(self.natural_order) == 0):
-        #    self.get_natural_ordering(input_data, input_dataset, dims)
+        if self.use_natural_ordering and (len(self.natural_order) == 0):
+            self.get_natural_ordering(input_data, input_dataset)
         
         n_levels = 1 # Default to 1 if no level dimension is present
         if level_index != -1:
@@ -150,7 +166,8 @@ class RealInfoProcessor:
                 idx = []
                 if level_index == -1:
                     flat_array = np.asarray(input_data).flatten()
-                    #flat_array = flat_array[self.natural_order]
+                    if self.use_natural_ordering:
+                        flat_array = flat_array[self.natural_order]
                 else:
                     # extract a flattened array of the i-th level.
                     idx = [slice(None)] * input_data.ndim
@@ -158,10 +175,16 @@ class RealInfoProcessor:
                     subarray = input_data[tuple(idx)]
                     reshape_dims = subarray.shape
                     flat_array = np.asarray(subarray).flatten()
-                    #flat_array = flat_array[self.natural_order]
+                    if self.use_natural_ordering:
+                        flat_array = flat_array[self.natural_order]
+                    
+                    if (prod(reshape_dims) != len(flat_array)):
+                        print(f"Error 1: reshape_dims {reshape_dims} does not match length of flat_array {len(flat_array)} for variable {variable} at level {i}.")
+                        return input_data, -1
+                    result[tuple(idx)] = flat_array.reshape(reshape_dims)
 
                 real_info_per_bit[i] = real_info.bitwise_real_information(
-                    flat_array, len(flat_array), self.config
+                    flat_array, len(flat_array), self.real_info_config_path
                 )
                     
                 shave_tolerance = self.real_info_tol
@@ -172,9 +195,9 @@ class RealInfoProcessor:
                 if self.n_bits_to_shave_default == -1:
                     if timestep % self.real_info_eval_freq == 0:
                         if level_index == -1:
-                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[0], self.config)
+                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[0], self.real_info_config_path)
                         else:
-                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[i], self.config)
+                            self.bits_to_shave[i] = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[i], self.real_info_config_path)
                 else:
                     self.bits_to_shave[i] = self.n_bits_to_shave_default
                 # XXX: Hack, limit the number of bits to shave to 15
@@ -183,14 +206,21 @@ class RealInfoProcessor:
                 tmp_data = real_info.shave(flat_array, len(flat_array), self.bits_to_shave[i])
 
                 if level_index == -1:
-                    #result = tmp_data[self.permute_order].reshape(reshape_dims)
-                    result = tmp_data.reshape(reshape_dims)
+                    if (prod(reshape_dims) != len(tmp_data)):
+                        print(f"Error 2: reshape_dims {reshape_dims} does not match length of tmp_data {len(tmp_data)} for variable {variable}.")
+                        return input_data, -1
+                    if self.use_natural_ordering:
+                        result = tmp_data[self.permute_order].reshape(reshape_dims)
+                    else:
+                        result = tmp_data.reshape(reshape_dims)
                 else:
-                    # Write the shaved slice back into the corresponding level.
-                    # Replacing ``result`` here collapses the full 3D field down to
-                    # the last processed level, which breaks multi-level variables.
-                    #result[tuple(idx)] = tmp_data[self.permute_order].reshape(reshape_dims)
-                    result[tuple(idx)] = tmp_data.reshape(reshape_dims)
-            return result, np.asarray(self.bits_to_shave), real_info_per_bit
+                    if (prod(reshape_dims) != len(tmp_data)):
+                        print(f"Error 3: reshape_dims {reshape_dims} does not match length of tmp_data {len(tmp_data)} for variable {variable} at level {i}.")
+                        return input_data, -1
+                    if self.use_natural_ordering:
+                        result[tuple(idx)] = tmp_data[self.permute_order].reshape(reshape_dims)
+                    else:
+                        result[tuple(idx)] = tmp_data.reshape(reshape_dims)
+            return result, np.asarray(self.bits_to_shave)
         else:
             return input_data, np.zeros(n_levels, dtype=np.int32), real_info_per_bit
