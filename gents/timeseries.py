@@ -171,7 +171,6 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                     n_levels = var_shape[index]
 
             bits_shaved = []
-            real_info_per_bit = []
             if len(var_shape) > 0 and "time" in var_dims:
                 #for i in range(0, var_shape[0], chunksizes[0]):
                 #    end = min(i + chunksizes[0], var_shape[0])
@@ -185,20 +184,18 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                     if i == 0:
                         shaved = np.zeros(n_levels, dtype=np.int32)
 
-                    var_data[i:end], shaved, bit_info = real_info_processor.shave_data(
+                    var_data[i:end], shaved = real_info_processor.shave_data(
                         input_data, agg_hf_ds, primary_var, var_dims, shaved, i, end - i
                     )
                     bits_shaved.append(shaved)
-                    real_info_per_bit.append(bit_info)
             else:
                 #var_data[:] = agg_hf_ds.get_var_vals(primary_var)
                 input_data = agg_hf_ds.get_var_vals(primary_var)
                 shaved = np.zeros(n_levels, dtype=np.int32)
-                var_data[:], shaved, bit_info = real_info_processor.shave_data(
+                var_data[:], shaved = real_info_processor.shave_data(
                     input_data, agg_hf_ds, primary_var, var_dims, shaved, 0
                 )
                 bits_shaved.append(shaved)
-                real_info_per_bit.append(bit_info)
 
             #ts_ds[primary_var].setncattr("bits_shaved", np.asarray(bits_shaved, dtype=np.int32)) # Want to move this to a secondary variable rather than attribute.
             bits_shaved = np.asarray(bits_shaved, dtype=np.int32)
@@ -213,19 +210,6 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                                                     complevel=complevel,
                                                     compression=compression)
             bits_shaved_data[:] = bits_shaved
-
-            real_info_per_bit = np.asarray(real_info_per_bit, dtype=np.float64)
-            real_info_dim_names = ("real_info_per_bit_time", "levels", "bit_position")
-            real_info_dims = real_info_per_bit.shape
-            for index, dim in enumerate(real_info_dim_names):
-                if dim not in ts_ds.dimensions:
-                    ts_ds.createDimension(dim, real_info_dims[index])
-            real_info_data = ts_ds.createVariable("real_info_per_bit",
-                                                   np.float64,
-                                                   real_info_dim_names,
-                                                   complevel=complevel,
-                                                   compression=compression)
-            real_info_data[:] = real_info_per_bit
 
         for secondary_var in secondary_vars_data:
             var_shape = agg_hf_ds.get_var_data_shape(secondary_var)
