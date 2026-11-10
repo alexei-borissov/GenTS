@@ -26,6 +26,9 @@ classifiers = [
 Homepage = "https://github.com/AgentOxygen/GenTS"
 Issues = "https://github.com/AgentOxygen/GenTS"
 
+[project.optional-dependencies]
+quality = ["xarray", "scipy", "ldcpy", "astropy"]
+
 [tool.setuptools]
 packages = ["gents"]
 

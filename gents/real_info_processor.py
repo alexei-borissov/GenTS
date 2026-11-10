@@ -238,6 +238,11 @@ real_info_processor.py
 
 Handles real information compression and bit shaving for floating-point data.
 """
+import copy
+import hashlib
+import logging
+import math
+from time import perf_counter
 import numpy as np
 import sys
 import yaml
@@ -247,6 +252,10 @@ from typing import Any, Optional
 # Add path to access the real_info module from real-information package
 sys.path.insert(1, str(Path(__file__).parent.parent.parent / 'install' / 'real-information'))
 import real_info
+
+logger = logging.getLogger(__name__)
+QUALITY_DECISIONS = {"within_cap": 0, "override_accepted": 1,
+                     "cap_fallback": 2, "invalid_score_fallback": 3}
 
 def prod(iterable):
     """
@@ -275,36 +284,114 @@ class RealInfoProcessor:
         
         :param config_path: Path to YAML configuration file containing real info settings
         """
+        config = {}
         if config_path is not None:
-            # Load configuration from YAML file
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            self.real_info_flag = config.get('use_real_info', False)
-            self.real_info_tol = config.get('default_real_info', 0.99)
-            self.real_info_per_variable = {}
-            variables = config.get("variables", [])
-            if isinstance(variables, list):
-                for var in variables:
-                    var_name = var.get("var_name")
-                    var_tol = var.get("real_info", self.real_info_tol)
-                    self.real_info_per_variable[var_name] = var_tol
-            self.real_info_eval_freq = config.get('real_info_eval_freq', 1)
-            self.use_natural_ordering = config.get('use_natural_ordering', True)
-            self.n_bits_to_shave_default = n_bits_to_shave
-            self.bits_to_shave = []
-            self.natural_order = []
-            self.permute_order = []
-            # remember config path for passing to underlying real-info C library
-            self.real_info_config_path = config_path
+            with open(config_path, 'r') as stream:
+                config = yaml.safe_load(stream) or {}
+        if not isinstance(config, dict):
+            raise ValueError("Real-information configuration must be a mapping")
+        self.real_info_flag = config.get('use_real_info', False)
+        self.real_info_tol = config.get('default_real_info', 0.99)
+        self.fixed_point = config.get('fixed_point', False)
+        self.cap_policy = config.get('cap_policy', 'hard')
+        if self.cap_policy not in ('hard', 'dssim_override'):
+            raise ValueError("cap_policy must be hard or dssim_override")
+        self.dssim_threshold = config.get('dssim_threshold', 0.995)
+        if (isinstance(self.dssim_threshold, bool) or not isinstance(self.dssim_threshold, (int, float)) or
+                not math.isfinite(self.dssim_threshold) or not 0 <= self.dssim_threshold <= 1):
+            raise ValueError("dssim_threshold must be finite and between 0 and 1")
+        self.dssim_steps = {}
+        for axis in ('latitude', 'longitude'):
+            value = config.get(f'dssim_{axis}_step')
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                                      not math.isfinite(value) or value <= 0):
+                raise ValueError(f"dssim_{axis}_step must be positive and finite")
+            self.dssim_steps[f'{axis}_step'] = value
+        self.real_info_per_variable = {}
+        self.max_shave_bits = self._validate_cap(config.get('max_shave_bits'))
+        self.max_shave_bits_per_variable = {}
+        variables = config.get('variables', [])
+        if not isinstance(variables, list):
+            raise ValueError("variables must be a list of variable mappings")
+        for item in variables:
+            if not isinstance(item, dict) or not isinstance(item.get('var_name'), str) or not item['var_name']:
+                raise ValueError("Each variable mapping needs a nonempty var_name")
+            name = item['var_name']
+            if name in self.real_info_per_variable:
+                raise ValueError(f"Duplicate variable settings for {name}")
+            self.real_info_per_variable[name] = item.get('real_info', self.real_info_tol)
+            if 'max_shave_bits' in item:
+                self.max_shave_bits_per_variable[name] = self._validate_cap(item['max_shave_bits'])
+        self.real_info_eval_freq = config.get('real_info_eval_freq', 1)
+        if type(self.real_info_eval_freq) is not int or self.real_info_eval_freq < 1:
+            raise ValueError("real_info_eval_freq must be a positive integer")
+        self.use_natural_ordering = config.get('use_natural_ordering', True)
+        self.n_bits_to_shave_default = config.get('shave_bits', n_bits_to_shave)
+        if type(self.n_bits_to_shave_default) is not int or not -1 <= self.n_bits_to_shave_default <= 63:
+            raise ValueError("shave_bits must be -1 (adaptive), or an integer from 0 to 63")
+        if self.cap_policy == 'dssim_override' and (not self.real_info_flag or self.n_bits_to_shave_default != -1):
+            raise ValueError("dssim_override requires adaptive real-information selection")
+        self.bits_to_shave = []
+        self.natural_order = []
+        self.permute_order = []
+        self.real_info_config_path = str(config_path) if config_path is not None else None
+        self._quality_scorer = None
+        self._quality_grid_key = None
+        self.reset_output_state()
 
-        else:
-            # Use provided parameters (backward compatibility)
-            self.real_info_flag = False
-            self.real_info_tol =  0.99
-            self.use_natural_ordering = True
-            self.real_info_config_path = None
-    
+    @staticmethod
+    def _validate_cap(value):
+        if value is not None and (type(value) is not int or not 0 <= value <= 63):
+            raise ValueError("max_shave_bits must be null or an integer from 0 to 63")
+        return value
+
+    def resolved_cap(self, variable, dtype):
+        cap = self.max_shave_bits_per_variable.get(variable, self.max_shave_bits)
+        maximum = 63 if self.fixed_point else np.finfo(dtype).nmant
+        if cap is not None and cap > maximum:
+            raise ValueError(f"max_shave_bits for {variable} exceeds the representation limit {maximum}")
+        return cap
+
+    def reset_timings(self):
+        """Start a fresh output-file summary; no per-level timers or shared state."""
+        self.timings = {}
+        self.last_timing = None
+
+    def reset_output_state(self):
+        """Separate output files/variables while retaining reusable grid geometry."""
+        self.reset_timings()
+        self._ri_recommendations = {}
+        self.last_quality = None
+
+    def quality_snapshot(self):
+        return copy.deepcopy(self.last_quality)
+
+    def _prepare_dssim(self, dataset, dims, input_shape, level_index):
+        spatial = [name for index, name in enumerate(dims)
+                   if name != 'time' and index != level_index]
+        if spatial != ['ncol']:
+            raise ValueError("dssim_override currently requires spatial dimension ncol")
+        try:
+            latitude, longitude = (np.asarray(dataset.get_var_vals(name)) for name in ('lat', 'lon'))
+        except (KeyError, AttributeError) as error:
+            raise ValueError("dssim_override requires lat(ncol) and lon(ncol) coordinates") from error
+        if latitude.ndim != 1 or longitude.shape != latitude.shape or len(latitude) != input_shape[dims.index('ncol')]:
+            raise ValueError("Online DSSIM needs matching lat(ncol)/lon(ncol) coordinates")
+        identity = hashlib.sha256()
+        for values in (latitude, longitude):
+            identity.update(np.ascontiguousarray(values, dtype=np.float64).tobytes())
+        key = (identity.hexdigest(), tuple(self.dssim_steps.values()))
+        if self._quality_scorer is None or key != self._quality_grid_key:
+            from gents.spatial_quality import cached_ncol_scorer
+            self._quality_scorer = cached_ncol_scorer(key, latitude, longitude, **self.dssim_steps)
+            self._quality_grid_key = key
+            # Natural ordering must follow the same source grid as the scorer.
+            self.natural_order, self.permute_order = [], []
+        return self._quality_scorer
+
+    def timing_summary(self, variable):
+        return copy.deepcopy(self.timings.get(variable, {}))
+
     @staticmethod
     def is_float_type(x: Any) -> bool:
         """
@@ -342,11 +429,61 @@ class RealInfoProcessor:
 
     
     def shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
+        """Time the complete shaving operation, grouped by selection mode.
+
+        Selection calls include all trial shaves and information calculations.
+        Timing totals across workers are accumulated call time, not job walltime.
+        """
+        started = perf_counter()
+        self._timing_mode = 'bypass'
+        self._timing_cap = None
+        self._timing_dtype = None
+        self.last_quality = None
+        failed = True
+        result = None
+        try:
+            result = self._shave_data(input_data, input_dataset, variable, dims,
+                                      bits_shaved, timestep, time_chunk_size, n_bits_to_shave)
+            failed = False
+            return result
+        except BaseException:
+            self._ri_recommendations.pop(variable, None)
+            raise
+        finally:
+            elapsed = perf_counter() - started
+            record = self.timings.setdefault(variable, {'modes': {}, 'calls': 0, 'seconds': 0.0})
+            record.update(max_shave_bits=self._timing_cap, fixed_point=bool(self.fixed_point),
+                          cap_policy=self.cap_policy, dssim_threshold=self.dssim_threshold,
+                          dtype=self._timing_dtype,
+                          real_info_tolerance=self.real_info_per_variable.get(variable, self.real_info_tol),
+                          requested_shave_bits=self.n_bits_to_shave_default,
+                          real_info_eval_freq=self.real_info_eval_freq)
+            record['calls'] += 1
+            record['seconds'] += elapsed
+            mode = record['modes'].setdefault(self._timing_mode, {'calls': 0, 'seconds': 0.0, 'failed_calls': 0})
+            mode['calls'] += 1
+            mode['seconds'] += elapsed
+            mode['failed_calls'] += int(failed)
+            if not failed:
+                counts = np.asarray(result[1])
+                minimum, maximum = int(counts.min()), int(counts.max())
+                record['min_bits_shaved'] = min(record.get('min_bits_shaved', minimum), minimum)
+                record['max_bits_shaved'] = max(record.get('max_bits_shaved', maximum), maximum)
+                if self.last_quality is not None:
+                    decisions = record.setdefault('decisions', {name: 0 for name in QUALITY_DECISIONS})
+                    codes = self.last_quality['shave_decision']
+                    for name, code in QUALITY_DECISIONS.items():
+                        decisions[name] += int(np.count_nonzero(codes == code))
+                    record['dssim_grid'] = self._quality_scorer.metadata()
+            self.last_timing = {'mode': self._timing_mode, 'seconds': elapsed, 'failed': failed}
+
+    def _shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
         """
         Apply real information-based bit shaving to input data.
         
         Shaves least significant bits from floating-point data while preserving
         information content based on the configured tolerance.
+        If shave_bits is configured, shave that many bits without searching.
         
         :param input_data: Input data array to be shaved
         :param input_dataset: Dataset object containing metadata (must have get_var_dtype method)
@@ -361,14 +498,30 @@ class RealInfoProcessor:
         assert(time_chunk_size == 1) 
 
         input_dtype = input_dataset.get_var_dtype(variable)
+        self._timing_dtype = str(np.dtype(input_dtype))
 
         level_index = -1
-        if "lev" in dims:
-            level_index = dims.index("lev")
-        elif "ilev" in dims:
-            level_index = dims.index("ilev")
+        for dimension in ("lev", "ilev", "zl", "zi"):
+            if dimension in dims:
+                level_index = dims.index(dimension)
+                break
 
+        if not self.real_info_flag or not self.is_float_type(input_dtype):
+            return input_data, np.zeros(input_data.shape[level_index] if level_index != -1 else 1, dtype=np.int32)
+        self._timing_mode = ('fixed' if self.n_bits_to_shave_default != -1 else
+                             'selection' if timestep % self.real_info_eval_freq == 0 else 'cached')
+        cap = self.resolved_cap(variable, input_dtype)
+        self._timing_cap = cap
+        override = self.cap_policy == 'dssim_override'
+        if override and cap is None:
+            raise ValueError(f"dssim_override needs a fallback cap for {variable}")
+        physical_maximum = 63 if self.fixed_point else np.finfo(input_dtype).nmant
+        if cap is None and self.n_bits_to_shave_default > physical_maximum:
+            raise ValueError(f"shave_bits for {variable} exceeds the representation limit {physical_maximum}")
         result = np.zeros(np.shape(input_data), dtype=input_dtype)
+
+        scorer = self._prepare_dssim(input_dataset, dims, input_data.shape, level_index) if override else None
+        score_attrs = input_dataset.get_var_attrs(variable) if override else None
 
         if self.use_natural_ordering and (len(self.natural_order) == 0):
             self.get_natural_ordering(input_data, input_dataset)
@@ -376,8 +529,21 @@ class RealInfoProcessor:
         n_levels = 1 # Default to 1 if no level dimension is present
         if level_index != -1:
             n_levels = input_data.shape[level_index]
+        reevaluate = timestep % self.real_info_eval_freq == 0
+        if override:
+            cached = self._ri_recommendations.get(variable)
+            if timestep == 0 or cached is None or cached.shape != (n_levels,):
+                cached = np.zeros(n_levels, dtype=np.int32)
+                reevaluate = True
+            self._timing_mode = 'selection' if reevaluate else 'cached'
+            recommendations = cached.copy()
+            self.last_quality = {'ri_recommended_bits': np.zeros(n_levels, dtype=np.int32),
+                                 'dssim_candidate': np.full(n_levels, np.nan),
+                                 'shave_decision': np.zeros(n_levels, dtype=np.int8)}
         if self.real_info_flag and self.is_float_type(input_dtype):
-            self.bits_to_shave = bits_shaved
+            self.bits_to_shave = np.asarray(bits_shaved, dtype=np.int32).copy()
+            if self.bits_to_shave.shape != (n_levels,):
+                raise ValueError(f"Expected {n_levels} previous bit counts for {variable}")
             for i in range(n_levels):
                 reshape_dims = input_data.shape
                 idx = []
@@ -405,21 +571,43 @@ class RealInfoProcessor:
                 if variable in self.real_info_per_variable:
                     shave_tolerance = self.real_info_per_variable[variable]
 
-                tmp_data = None
+                previous = int(recommendations[i] if override else self.bits_to_shave[i])
+                limit = physical_maximum if override or cap is None else cap
+                previous = max(0, min(previous, limit))
                 if self.n_bits_to_shave_default == -1:
-                    if timestep % self.real_info_eval_freq == 0:
-                        if level_index == -1:
-                            self.bits_to_shave[i], tmp_data = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[0], self.real_info_config_path)
-                        else:
-                            self.bits_to_shave[i], tmp_data = real_info.pick_bits_to_shave_binary_search( flat_array, len(flat_array), shave_tolerance, self.bits_to_shave[i], self.real_info_config_path)
+                    if reevaluate:
+                        options = {'max_shave_bits': physical_maximum} if override else ({} if cap is None else {'max_shave_bits': cap})
+                        self.bits_to_shave[i], tmp_data = real_info.pick_bits_to_shave_binary_search(
+                            flat_array, len(flat_array), shave_tolerance, previous,
+                            self.real_info_config_path, **options)
                     else:
-                        tmp_data = real_info.shave(flat_array, len(flat_array), self.bits_to_shave[i], self.real_info_config_path)
+                        self.bits_to_shave[i] = previous
+                        tmp_data = real_info.shave(flat_array, len(flat_array), previous, self.real_info_config_path)
                 else:
-                    #self.bits_to_shave[i] = self.n_bits_to_shave_default
-                    self.bits_to_shave[i] = -1
-                # XXX: Hack, limit the number of bits to shave to 15
-                #self.bits_to_shave[i] = min(self.bits_to_shave[i], 15)
-            
+                    self.bits_to_shave[i] = min(self.n_bits_to_shave_default, limit)
+                    tmp_data = real_info.shave(flat_array, len(flat_array), int(self.bits_to_shave[i]), self.real_info_config_path)
+
+                if override:
+                    recommended = int(self.bits_to_shave[i])
+                    recommendations[i] = recommended
+                    self.last_quality['ri_recommended_bits'][i] = recommended
+                    if recommended > cap:
+                        # The score is spatial: undo the RI permutation before regridding.
+                        source = flat_array[self.permute_order] if self.use_natural_ordering else flat_array
+                        candidate = tmp_data[self.permute_order] if self.use_natural_ordering else tmp_data
+                        score = scorer.score(source, candidate, attrs=score_attrs)
+                        self.last_quality['dssim_candidate'][i] = score
+                        if np.isfinite(score) and score > self.dssim_threshold:
+                            decision = 'override_accepted'
+                        else:
+                            decision = 'cap_fallback' if np.isfinite(score) else 'invalid_score_fallback'
+                            self.bits_to_shave[i] = cap
+                            tmp_data = real_info.shave(flat_array, len(flat_array), cap, self.real_info_config_path)
+                            if not np.isfinite(score):
+                                logger.warning("Invalid DSSIM score for %s, timestep %s, level %s; using cap %s",
+                                               variable, timestep, i, cap)
+                        self.last_quality['shave_decision'][i] = QUALITY_DECISIONS[decision]
+
                 if level_index == -1:
                     if (prod(reshape_dims) != len(tmp_data)):
                         print(f"Error 2: reshape_dims {reshape_dims} does not match length of tmp_data {len(tmp_data)} for variable {variable}.")
@@ -436,6 +624,8 @@ class RealInfoProcessor:
                         result[tuple(idx)] = tmp_data[self.permute_order].reshape(reshape_dims)
                     else:
                         result[tuple(idx)] = tmp_data.reshape(reshape_dims)
+            if override:
+                self._ri_recommendations[variable] = recommendations
             return result, np.asarray(self.bits_to_shave)
         else:
             return input_data, [np.int32(0)]

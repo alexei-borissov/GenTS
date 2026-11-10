@@ -15,12 +15,13 @@ from gents.meta import get_attributes
 from gents.mhfdataset import MHFDataset
 from gents.datastore import GenTSDataStore
 from gents.utils import get_version, LOG_LEVEL_IO_WARNING, ProgressBar
-from gents.real_info_processor import RealInfoProcessor
+from gents.real_info_processor import RealInfoProcessor, QUALITY_DECISIONS
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import traceback
 import logging
 import copy
 import warnings
+import json
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,8 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
     :rtype: str
     """
     global_attrs = agg_hf_ds.get_global_attrs()
+    if real_info_processor is not None:
+        real_info_processor.reset_output_state()
 
     if overwrite and isfile(ts_out_path):
         remove(ts_out_path)
@@ -145,7 +148,8 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
 
             var_dtype = agg_hf_ds.get_var_dtype(primary_var)
             if np.prod(var_shape)*var_dtype.itemsize < 4*(1024**2):
-                chunksizes = var_shape
+                # Changing the time chunk must not change the loop's time span.
+                chunksizes = list(var_shape)
             else:
                 time_chunk_size = max(1, 4*(1024**2) // (np.prod(var_shape[1:]) * var_dtype.itemsize))
                 chunksizes = [time_chunk_size] + var_shape[1:]
@@ -167,10 +171,11 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
 
             n_levels = 1
             for index, dim in enumerate(var_dims):
-                if dim in ("lev", "zl", "zi"):
+                if dim in ("lev", "ilev", "zl", "zi"):
                     n_levels = var_shape[index]
 
             bits_shaved = []
+            quality_rows = []
             if len(var_shape) > 0 and "time" in var_dims:
                 #for i in range(0, var_shape[0], chunksizes[0]):
                 #    end = min(i + chunksizes[0], var_shape[0])
@@ -187,7 +192,9 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                     var_data[i:end], shaved = real_info_processor.shave_data(
                         input_data, agg_hf_ds, primary_var, var_dims, shaved, i, end - i
                     )
-                    bits_shaved.append(shaved)
+                    bits_shaved.append(np.asarray(shaved).copy())
+                    if real_info_processor.last_quality is not None:
+                        quality_rows.append(real_info_processor.quality_snapshot())
             else:
                 #var_data[:] = agg_hf_ds.get_var_vals(primary_var)
                 input_data = agg_hf_ds.get_var_vals(primary_var)
@@ -195,7 +202,9 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                 var_data[:], shaved = real_info_processor.shave_data(
                     input_data, agg_hf_ds, primary_var, var_dims, shaved, 0
                 )
-                bits_shaved.append(shaved)
+                bits_shaved.append(np.asarray(shaved).copy())
+                if real_info_processor.last_quality is not None:
+                    quality_rows.append(real_info_processor.quality_snapshot())
 
             #ts_ds[primary_var].setncattr("bits_shaved", np.asarray(bits_shaved, dtype=np.int32)) # Want to move this to a secondary variable rather than attribute.
             bits_shaved = np.asarray(bits_shaved, dtype=np.int32)
@@ -210,6 +219,28 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                                                     complevel=complevel,
                                                     compression=compression)
             bits_shaved_data[:] = bits_shaved
+            if quality_rows:
+                for name, dtype, description in (
+                    ("ri_recommended_bits", "i4", "RI count before the DSSIM fallback decision"),
+                    ("dssim_candidate", "f8", "Above-cap candidate score; NaN when not evaluated"),
+                    ("shave_decision", "i1", "DSSIM cap-override decision"),
+                ):
+                    options = {"fill_value": np.nan} if name == "dssim_candidate" else {}
+                    diagnostic = ts_ds.createVariable(name, dtype, bits_shaved_dim_names,
+                        complevel=complevel, compression=compression, **options)
+                    diagnostic[:] = np.stack([row[name] for row in quality_rows])
+                    diagnostic.setncattr("long_name", description)
+                    if name == "shave_decision":
+                        diagnostic.setncattr("flag_values", np.array(list(QUALITY_DECISIONS.values()), dtype=np.int8))
+                        diagnostic.setncattr("flag_meanings", " ".join(QUALITY_DECISIONS))
+                var_data.setncattr("cap_policy", real_info_processor.cap_policy)
+                var_data.setncattr("dssim_threshold", real_info_processor.dssim_threshold)
+                var_data.setncattr("dssim_pass_rule", "finite score strictly greater than threshold")
+                var_data.setncattr("max_shave_bits_role", "fallback_when_above_cap_candidate_fails")
+            timing = real_info_processor.timing_summary(primary_var)
+            var_data.setncattr("gents_shave_timing", json.dumps(timing, sort_keys=True))
+            if timing.get("max_shave_bits") is not None:
+                var_data.setncattr("max_shave_bits", timing["max_shave_bits"])
 
         for secondary_var in secondary_vars_data:
             var_shape = agg_hf_ds.get_var_data_shape(secondary_var)
@@ -240,7 +271,7 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
     return ts_out_path
 
 
-def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, real_info_processor):
+def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, real_info_processor, return_timings=False):
     """
     Generates time-series files for a group of history files.
 
@@ -263,8 +294,13 @@ def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, re
     :type ts_args: dict
     :returns: List of paths to the generated time-series files.
     :rtype: list[str]
+
+    ``return_timings=True`` is used by the collection's worker pool to return
+    a dictionary containing ``paths`` and per-file whole-call ``timings``.
+    The default retains the path-list interface for direct callers.
     """
     ts_paths = []
+    timings = []
     with MHFDataset(hf_paths) as agg_hf_ds:
         secondary_vars_data = {}
         
@@ -285,8 +321,12 @@ def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, re
                 real_info_processor=real_info_processor,
                 **args
             ))
+            timing = real_info_processor.timing_summary(variable)
+            timings.append({"path": str(ts_out_path), "variable": variable,
+                            "status": "computed" if timing else "reused_or_auxiliary",
+                            **timing})
     
-    return ts_paths
+    return {"paths": ts_paths, "timings": timings} if return_timings else ts_paths
 
 
 def get_timestamp_format(dt, subhour_format="%Y%m%d%H%M%S", hourly_format="%Y%m%d%H", daily_format="%Y%m%d", monthly_format="%Y%m", yearly_format="%Y"):
@@ -807,6 +847,10 @@ class TSCollection:
         :type raise_errors: bool
         :returns: List of paths to all generated time-series output files.
         :rtype: list[str]
+
+        Per-file whole-``shave_data`` timings returned by workers are available
+        in ``generation_timings`` after execution. These are accumulated call
+        elapsed times, not the collection's parallel wall-clock duration.
         """
         self.create_directories()
         results = []
@@ -867,7 +911,7 @@ class TSCollection:
                 })
 
         with ProcessPoolExecutor(max_workers=self.__num_processes) as executor:
-            futures = {executor.submit(generate_time_series, **args): args for args in optimized_orders}
+            futures = {executor.submit(generate_time_series, return_timings=True, **args): args for args in optimized_orders}
             #prog_bar = ProgressBar(total=len(futures), label="Generating Timeseries")
             for future in as_completed(futures):
                 try:
@@ -882,8 +926,14 @@ class TSCollection:
                     # prog_bar.step()
         
         output_paths = []
+        self.generation_timings = []
         for result in results:
+            if isinstance(result, dict):
+                self.generation_timings.extend(result["timings"])
+                result = result["paths"]
             for path in result:
                 output_paths.append(path)
+
+        self.generation_timings.sort(key=lambda item: item["path"])
 
         return output_paths
