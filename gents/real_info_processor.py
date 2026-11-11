@@ -242,6 +242,7 @@ import copy
 import hashlib
 import logging
 import math
+from contextlib import contextmanager
 from time import perf_counter
 import numpy as np
 import sys
@@ -353,7 +354,7 @@ class RealInfoProcessor:
         return cap
 
     def reset_timings(self):
-        """Start a fresh output-file summary; no per-level timers or shared state."""
+        """Start a fresh output-file summary without retaining per-level records."""
         self.timings = {}
         self.last_timing = None
 
@@ -391,6 +392,20 @@ class RealInfoProcessor:
 
     def timing_summary(self, variable):
         return copy.deepcopy(self.timings.get(variable, {}))
+
+    @contextmanager
+    def _time_phase(self, name):
+        """Accumulate a phase's elapsed time, including calls that raise."""
+        started = perf_counter()
+        failed = True
+        try:
+            yield
+            failed = False
+        finally:
+            phase = self._timing_phases[name]
+            phase['seconds'] += perf_counter() - started
+            phase['calls'] += 1
+            phase['failed_calls'] += int(failed)
 
     @staticmethod
     def is_float_type(x: Any) -> bool:
@@ -431,13 +446,20 @@ class RealInfoProcessor:
     def shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
         """Time the complete shaving operation, grouped by selection mode.
 
-        Selection calls include all trial shaves and information calculations.
+        The bit_selection phase includes all trial shaves and information
+        calculations within the selector. DSSIM preparation and scoring are
+        measured separately; scoring includes candidate regridding/CF decoding.
+        The shave phase covers direct fixed, cached, and fallback operations.
         Timing totals across workers are accumulated call time, not job walltime.
         """
         started = perf_counter()
         self._timing_mode = 'bypass'
         self._timing_cap = None
         self._timing_dtype = None
+        self._timing_phases = {
+            name: {'calls': 0, 'seconds': 0.0, 'failed_calls': 0}
+            for name in ('bit_selection', 'dssim_prepare', 'dssim_score', 'shave')
+        }
         self.last_quality = None
         failed = True
         result = None
@@ -460,6 +482,11 @@ class RealInfoProcessor:
                           real_info_eval_freq=self.real_info_eval_freq)
             record['calls'] += 1
             record['seconds'] += elapsed
+            phases = record.setdefault('phases', {})
+            for name, measured in self._timing_phases.items():
+                phase = phases.setdefault(name, {'calls': 0, 'seconds': 0.0, 'failed_calls': 0})
+                for field, value in measured.items():
+                    phase[field] += value
             mode = record['modes'].setdefault(self._timing_mode, {'calls': 0, 'seconds': 0.0, 'failed_calls': 0})
             mode['calls'] += 1
             mode['seconds'] += elapsed
@@ -475,7 +502,8 @@ class RealInfoProcessor:
                     for name, code in QUALITY_DECISIONS.items():
                         decisions[name] += int(np.count_nonzero(codes == code))
                     record['dssim_grid'] = self._quality_scorer.metadata()
-            self.last_timing = {'mode': self._timing_mode, 'seconds': elapsed, 'failed': failed}
+            self.last_timing = {'mode': self._timing_mode, 'seconds': elapsed, 'failed': failed,
+                                'phases': copy.deepcopy(self._timing_phases)}
 
     def _shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
         """
@@ -520,7 +548,10 @@ class RealInfoProcessor:
             raise ValueError(f"shave_bits for {variable} exceeds the representation limit {physical_maximum}")
         result = np.zeros(np.shape(input_data), dtype=input_dtype)
 
-        scorer = self._prepare_dssim(input_dataset, dims, input_data.shape, level_index) if override else None
+        scorer = None
+        if override:
+            with self._time_phase('dssim_prepare'):
+                scorer = self._prepare_dssim(input_dataset, dims, input_data.shape, level_index)
         score_attrs = input_dataset.get_var_attrs(variable) if override else None
 
         if self.use_natural_ordering and (len(self.natural_order) == 0):
@@ -577,15 +608,18 @@ class RealInfoProcessor:
                 if self.n_bits_to_shave_default == -1:
                     if reevaluate:
                         options = {'max_shave_bits': physical_maximum} if override else ({} if cap is None else {'max_shave_bits': cap})
-                        self.bits_to_shave[i], tmp_data = real_info.pick_bits_to_shave_binary_search(
-                            flat_array, len(flat_array), shave_tolerance, previous,
-                            self.real_info_config_path, **options)
+                        with self._time_phase('bit_selection'):
+                            self.bits_to_shave[i], tmp_data = real_info.pick_bits_to_shave_binary_search(
+                                flat_array, len(flat_array), shave_tolerance, previous,
+                                self.real_info_config_path, **options)
                     else:
                         self.bits_to_shave[i] = previous
-                        tmp_data = real_info.shave(flat_array, len(flat_array), previous, self.real_info_config_path)
+                        with self._time_phase('shave'):
+                            tmp_data = real_info.shave(flat_array, len(flat_array), previous, self.real_info_config_path)
                 else:
                     self.bits_to_shave[i] = min(self.n_bits_to_shave_default, limit)
-                    tmp_data = real_info.shave(flat_array, len(flat_array), int(self.bits_to_shave[i]), self.real_info_config_path)
+                    with self._time_phase('shave'):
+                        tmp_data = real_info.shave(flat_array, len(flat_array), int(self.bits_to_shave[i]), self.real_info_config_path)
 
                 if override:
                     recommended = int(self.bits_to_shave[i])
@@ -595,14 +629,16 @@ class RealInfoProcessor:
                         # The score is spatial: undo the RI permutation before regridding.
                         source = flat_array[self.permute_order] if self.use_natural_ordering else flat_array
                         candidate = tmp_data[self.permute_order] if self.use_natural_ordering else tmp_data
-                        score = scorer.score(source, candidate, attrs=score_attrs)
+                        with self._time_phase('dssim_score'):
+                            score = scorer.score(source, candidate, attrs=score_attrs)
                         self.last_quality['dssim_candidate'][i] = score
                         if np.isfinite(score) and score > self.dssim_threshold:
                             decision = 'override_accepted'
                         else:
                             decision = 'cap_fallback' if np.isfinite(score) else 'invalid_score_fallback'
                             self.bits_to_shave[i] = cap
-                            tmp_data = real_info.shave(flat_array, len(flat_array), cap, self.real_info_config_path)
+                            with self._time_phase('shave'):
+                                tmp_data = real_info.shave(flat_array, len(flat_array), cap, self.real_info_config_path)
                             if not np.isfinite(score):
                                 logger.warning("Invalid DSSIM score for %s, timestep %s, level %s; using cap %s",
                                                variable, timestep, i, cap)

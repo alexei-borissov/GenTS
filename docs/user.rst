@@ -228,6 +228,44 @@ The above code will print the list of time series dictionaries. By default, ``TS
 
     ts_collection.execute()
 
+Bit-selection and DSSIM timings
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+After execution, ``ts_collection.generation_timings`` contains a timing summary
+for each output file. The primary variable also stores the summary as JSON in its
+``gents_shave_timing`` NetCDF attribute. Existing output files are not remeasured
+when reused.
+
+The ``seconds`` field measures the complete shaving operation. Its ``phases``
+mapping separates the following elapsed times, each with ``calls``, ``seconds``,
+and ``failed_calls`` counters:
+
+* ``bit_selection``: real-information selection of the shave count, including
+  information calculations and trial shaves inside the selector. Cached and
+  fixed counts do not incur selection calls.
+* ``dssim_prepare``: spatial scorer preparation, including interpolation geometry
+  construction or cache lookup.
+* ``dssim_score``: candidate scoring, including CF decoding, interpolation, and
+  the existing DSSIM calculation. Only candidates actually scored are counted.
+* ``shave``: direct application of fixed, cached, or fallback counts; trial shaves
+  inside bit selection are already included in ``bit_selection``.
+
+For example, after the execution above:
+
+.. code-block:: python
+
+    import json
+
+    for timing in ts_collection.generation_timings:
+        if timing["status"] == "computed":
+            print(timing["variable"], json.dumps(timing["phases"], sort_keys=True))
+
+Counters accumulate across levels and timesteps within each output file. Timed
+phases do not overlap; array ordering, copying, and bookkeeping contribute to
+the whole-call time outside these phases. Summing across workers gives
+accumulated elapsed time, not the parallel job's wall-clock duration. The timers
+do not change selection decisions or compression settings.
+
 Custom Dask Workflows with ``TSCollection``
 -------------------------------------------
 

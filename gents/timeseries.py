@@ -296,7 +296,8 @@ def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, re
     :rtype: list[str]
 
     ``return_timings=True`` is used by the collection's worker pool to return
-    a dictionary containing ``paths`` and per-file whole-call ``timings``.
+    a dictionary containing ``paths`` and per-file ``timings`` for the whole
+    shaving call and its selection/DSSIM phases.
     The default retains the path-list interface for direct callers.
     """
     ts_paths = []
@@ -848,9 +849,10 @@ class TSCollection:
         :returns: List of paths to all generated time-series output files.
         :rtype: list[str]
 
-        Per-file whole-``shave_data`` timings returned by workers are available
-        in ``generation_timings`` after execution. These are accumulated call
-        elapsed times, not the collection's parallel wall-clock duration.
+        Per-file ``shave_data`` timings returned by workers are available in
+        ``generation_timings`` after execution, including separate selection,
+        DSSIM preparation/scoring, and direct-shaving phases. These are
+        accumulated call elapsed times, not the parallel wall-clock duration.
         """
         self.create_directories()
         results = []
