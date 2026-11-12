@@ -220,12 +220,20 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                                                     compression=compression)
             bits_shaved_data[:] = bits_shaved
             if quality_rows:
-                for name, dtype, description in (
+                backoff = real_info_processor.cap_policy == 'dssim_backoff'
+                diagnostics = [
                     ("ri_recommended_bits", "i4", "RI count before the DSSIM fallback decision"),
-                    ("dssim_candidate", "f8", "Above-cap candidate score; NaN when not evaluated"),
-                    ("shave_decision", "i1", "DSSIM cap-override decision"),
-                ):
-                    options = {"fill_value": np.nan} if name == "dssim_candidate" else {}
+                    ("dssim_candidate", "f8", "Initial RI candidate score; NaN when cached" if backoff else
+                     "Above-cap candidate score; NaN when not evaluated"),
+                    ("shave_decision", "i1", "DSSIM selection decision"),
+                ]
+                if backoff:
+                    diagnostics.extend([
+                        ("dssim_final", "f8", "Verified DSSIM score of the written level; NaN when cached"),
+                        ("dssim_evaluations", "i4", "DSSIM calls including initial, zero and binary-search trials"),
+                    ])
+                for name, dtype, description in diagnostics:
+                    options = {"fill_value": np.nan} if dtype == "f8" else {}
                     diagnostic = ts_ds.createVariable(name, dtype, bits_shaved_dim_names,
                         complevel=complevel, compression=compression, **options)
                     diagnostic[:] = np.stack([row[name] for row in quality_rows])
@@ -235,8 +243,10 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                         diagnostic.setncattr("flag_meanings", " ".join(QUALITY_DECISIONS))
                 var_data.setncattr("cap_policy", real_info_processor.cap_policy)
                 var_data.setncattr("dssim_threshold", real_info_processor.dssim_threshold)
-                var_data.setncattr("dssim_pass_rule", "finite score strictly greater than threshold")
-                var_data.setncattr("max_shave_bits_role", "fallback_when_above_cap_candidate_fails")
+                var_data.setncattr("dssim_pass_rule", "finite score greater than or equal to threshold" if backoff
+                                  else "finite score strictly greater than threshold")
+                var_data.setncattr("max_shave_bits_role", "ignored_RI_recommendation_is_search_upper_bound" if backoff
+                                  else "fallback_when_above_cap_candidate_fails")
             timing = real_info_processor.timing_summary(primary_var)
             var_data.setncattr("gents_shave_timing", json.dumps(timing, sort_keys=True))
             if timing.get("max_shave_bits") is not None:
@@ -920,7 +930,7 @@ class TSCollection:
                     results.append(future.result())
                 except Exception as exc:
                     path = futures[future]
-                    logger.warning(f"Failed to load metadata for {path}: {exc}", exc_info=True)
+                    logger.warning(f"Failed to generate time series for {path}: {exc}", exc_info=True)
                     if raise_errors:
                         raise
                 #finally:

@@ -228,6 +228,56 @@ The above code will print the list of time series dictionaries. By default, ``TS
 
     ts_collection.execute()
 
+DSSIM selection policies
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The real-information YAML supports two optional DSSIM policies in addition to
+the default ``cap_policy: hard``. Neither changes the DSSIM metric or NetCDF
+compression algorithm.
+
+``cap_policy: dssim_override`` retains the cap-fallback policy: RI candidates
+above the configured cap require a finite score strictly greater than
+``dssim_threshold``. A failed candidate falls directly to the cap. Candidates at
+or below the cap are not scored, and RI reevaluation follows ``real_info_eval_freq``.
+
+To use binary backoff instead:
+
+.. code-block:: yaml
+
+    use_real_info: true
+    fixed_point: false
+    shave_bits: -1
+    default_real_info: 0.99
+    cap_policy: dssim_backoff
+    dssim_threshold: 0.995
+    real_info_eval_freq: 1
+
+Backoff evaluates RI afresh for every level at the interval specified by
+``real_info_eval_freq`` (in snapshots, starting at snapshot zero). Between
+evaluations, it reuses the final shave counts without RI selection or DSSIM
+scoring. Configured shave caps are ignored: the RI recommendation
+is the search upper bound. Its candidate is kept when the score is finite and
+greater than or equal to the threshold. Otherwise the original level is scored
+as the zero-bit endpoint, followed by binary-search trials between zero and the
+failed recommendation. Every trial shaves the original level, never a previous
+candidate. Nonfinite trial scores fail; an unscorable or failing original raises
+an error instead of claiming a passing result. Zero fallback preserves the
+original values exactly, including when fixed-point conversion was requested.
+
+Every newly selected backoff result has a verified passing score; cached
+snapshots are not scored again. DSSIM is not
+guaranteed monotonic in shave count, so binary search can miss a larger passing
+count. Only the initial recommendation uses RI; backoff trials evaluate DSSIM.
+
+Backoff outputs retain ``ri_recommended_bits``, ``dssim_candidate`` and
+``shave_decision`` and add ``dssim_final`` (the verified written-level score) and
+``dssim_evaluations`` (number of score calls). New decision codes are 4 for RI
+accepted, 5 for backoff accepted, 6 for zero fallback and 7 for cached counts.
+Cached snapshots retain the previous RI recommendation, store NaN scores and
+record zero DSSIM evaluations. Existing codes 0--3 keep their meanings. The
+effective RI frequency is also recorded in timing
+metadata as ``effective_real_info_eval_freq``.
+
 Bit-selection and DSSIM timings
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -247,8 +297,9 @@ and ``failed_calls`` counters:
   construction or cache lookup.
 * ``dssim_score``: candidate scoring, including CF decoding, interpolation, and
   the existing DSSIM calculation. Only candidates actually scored are counted.
-* ``shave``: direct application of fixed, cached, or fallback counts; trial shaves
-  inside bit selection are already included in ``bit_selection``.
+* ``shave``: direct application of fixed, cached, fallback, or DSSIM backoff
+  counts, including the zero-fallback copy. Trial shaves inside RI selection
+  are already included in ``bit_selection``.
 
 For example, after the execution above:
 
