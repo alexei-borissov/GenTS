@@ -178,14 +178,9 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
             bits_shaved = []
             quality_rows = []
             if len(var_shape) > 0 and "time" in var_dims:
-                #for i in range(0, var_shape[0], chunksizes[0]):
-                #    end = min(i + chunksizes[0], var_shape[0])
                 for i in range(0, var_shape[0]):
                     end = i + 1
                     input_data = agg_hf_ds.get_var_vals(primary_var, time_index_start=i, time_index_end=end)
-                    #var_data[i:end] = agg_hf_ds.get_var_vals(
-                    #    primary_var, time_index_start=i, time_index_end=end
-                    #)
                     
                     if i == 0:
                         shaved = np.zeros(n_levels, dtype=np.int32)
@@ -197,7 +192,6 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                     if real_info_processor.last_quality is not None:
                         quality_rows.append(real_info_processor.quality_snapshot())
             else:
-                #var_data[:] = agg_hf_ds.get_var_vals(primary_var)
                 input_data = agg_hf_ds.get_var_vals(primary_var)
                 shaved = np.zeros(n_levels, dtype=np.int32)
                 var_data[:], shaved = real_info_processor.shave_data(
@@ -207,7 +201,6 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                 if real_info_processor.last_quality is not None:
                     quality_rows.append(real_info_processor.quality_snapshot())
 
-            #ts_ds[primary_var].setncattr("bits_shaved", np.asarray(bits_shaved, dtype=np.int32)) # Want to move this to a secondary variable rather than attribute.
             bits_shaved = np.asarray(bits_shaved, dtype=np.int32)
             bits_shaved_dim_names = ("bits_shaved_time","levels")
             bits_shaved_dims = bits_shaved.shape
@@ -694,8 +687,6 @@ class TSCollection:
                     path_matched = True
                     break
             
-            #print(f"order_dict: {order_dict} var_glob: {var_glob}")
-            #if path_matched and fnmatch.fnmatch(order_dict["primary_var"], var_glob):
             if path_matched:
                 if (order_dict["primary_var"] is not None):
                     if fnmatch.fnmatch(order_dict["primary_var"], var_glob):
@@ -939,7 +930,6 @@ class TSCollection:
 
         with ProcessPoolExecutor(max_workers=self.__num_processes) as executor:
             futures = {executor.submit(generate_time_series, return_timings=True, **args): args for args in optimized_orders}
-            #prog_bar = ProgressBar(total=len(futures), label="Generating Timeseries")
             for future in as_completed(futures):
                 try:
                     results.append(future.result())
@@ -948,9 +938,6 @@ class TSCollection:
                     logger.warning(f"Failed to generate time series for {path}: {exc}", exc_info=True)
                     if raise_errors:
                         raise
-                #finally:
-                    # XXX: do we need to add the real_info_processor to the arguments list when generating timeseries? It was here before, but maybe needs to go elsewhere.
-                    # prog_bar.step()
         
         output_paths = []
         self.generation_timings = []
