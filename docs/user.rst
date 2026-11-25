@@ -240,6 +240,13 @@ above the configured cap require a finite score strictly greater than
 ``dssim_threshold``. A failed candidate falls directly to the cap. Candidates at
 or below the cap are not scored, and RI reevaluation follows ``real_info_eval_freq``.
 
+For native MOM6 grids, DSSIM requires more than ten cells on each horizontal
+axis. Scorable grids require ``use_natural_ordering: false``. Scalars and thin
+sections cannot be scored: the default ``dssim_unscorable: error`` raises an
+error, while ``dssim_unscorable: preserve`` writes the original values with
+zero bits shaved, without requiring natural ordering to be disabled. The
+preserved result records decision code 8 (``unscorable_preserved``).
+
 To use binary backoff instead:
 
 .. code-block:: yaml
@@ -260,12 +267,13 @@ is the search upper bound. Its candidate is kept when the score is finite and
 greater than or equal to the threshold. Otherwise the original level is scored
 as the zero-bit endpoint, followed by binary-search trials between zero and the
 failed recommendation. Every trial shaves the original level, never a previous
-candidate. Nonfinite trial scores fail; an unscorable or failing original raises
-an error instead of claiming a passing result. Zero fallback preserves the
-original values exactly, including when fixed-point conversion was requested.
+candidate. Nonfinite trial scores fail. If the original cannot establish a
+passing score, the default policy raises; ``dssim_unscorable: preserve`` instead
+writes the original without claiming a passing score. Zero fallback preserves
+the original values exactly, including when fixed-point conversion was requested.
 
-Every newly selected backoff result has a verified passing score; cached
-snapshots are not scored again. DSSIM is not
+Except for explicitly unscorable-preserved results, every newly selected backoff
+result has a verified passing score; cached snapshots are not scored again. DSSIM is not
 guaranteed monotonic in shave count, so binary search can miss a larger passing
 count. Only the initial recommendation uses RI; backoff trials evaluate DSSIM.
 

@@ -387,7 +387,7 @@ class RealInfoProcessor:
                 if not scorer.scorable and self.dssim_unscorable == 'error':
                     raise ValueError("DSSIM requires spatial dimension ncol or a MOM6 grid "
                                      "with more than ten cells on each horizontal axis")
-                if self.use_natural_ordering:
+                if scorer.scorable and self.use_natural_ordering:
                     raise ValueError("MOM6 DSSIM requires use_natural_ordering: false")
                 self._quality_scorer, self._quality_grid_key = scorer, key
             return self._quality_scorer
@@ -636,10 +636,6 @@ class RealInfoProcessor:
                 scorer = self._prepare_dssim(input_dataset, dims, input_data.shape, level_index)
         score_attrs = input_dataset.get_var_attrs(variable) if scorer is not None else None
 
-        # Preparing a new DSSIM grid clears the spatial permutation.
-        if self.use_natural_ordering and (len(self.natural_order) == 0):
-            self.get_natural_ordering(input_data, input_dataset)
-
         if quality_enabled:
             self.last_quality = {'ri_recommended_bits': np.zeros(n_levels, dtype=np.int32),
                                  'dssim_candidate': np.full(n_levels, np.nan),
@@ -647,13 +643,20 @@ class RealInfoProcessor:
             if backoff:
                 self.last_quality.update(dssim_final=np.full(n_levels, np.nan),
                                          dssim_evaluations=np.zeros(n_levels, dtype=np.int32))
-            if scorer is not None and getattr(scorer, 'scorable', True) is False:
+            unscorable = scorer is not None and getattr(scorer, 'scorable', True) is False
+            cached_preservation = backoff and not reevaluate and np.all(recommendations == -1)
+            if unscorable or cached_preservation:
                 # Scalars and thin sections have no valid cropped 2D score.
                 self.last_quality['ri_recommended_bits'].fill(-1)
                 self.last_quality['shave_decision'].fill(QUALITY_DECISIONS['unscorable_preserved'])
                 self._ri_recommendations[variable] = np.full(n_levels, -1, dtype=np.int32)
                 self._timing_mode = 'preserve'
                 return input_data, np.zeros(n_levels, dtype=np.int32)
+
+        # Preparing a new DSSIM grid clears the spatial permutation.
+        if self.use_natural_ordering and (len(self.natural_order) == 0):
+            self.get_natural_ordering(input_data, input_dataset)
+
         if self.real_info_flag and self.is_float_type(input_dtype):
             self.bits_to_shave = np.asarray(bits_shaved, dtype=np.int32).copy()
             if self.bits_to_shave.shape != (n_levels,):

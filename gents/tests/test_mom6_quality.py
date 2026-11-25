@@ -51,12 +51,14 @@ class MOM6QualityTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def processor(self, **changes):
+    def processor(self, *, default_ordering=False, **changes):
         options = dict(use_real_info=True, cap_policy='dssim_backoff',
                        default_real_info=.99, real_info_eval_freq=1,
                        fixed_point=False, use_natural_ordering=False,
                        dssim_unscorable='preserve')
         options.update(changes)
+        if default_ordering:
+            options.pop('use_natural_ordering')
         path = self.root / 'real_info.yaml'
         path.write_text(yaml.safe_dump(options))
         return RealInfoProcessor(path)
@@ -106,6 +108,53 @@ class MOM6QualityTests(unittest.TestCase):
         self.assertEqual(processor.last_quality['shave_decision'].tolist(),
                          [QUALITY_DECISIONS['unscorable_preserved']] * 2)
         self.assertTrue(np.isnan(processor.last_quality['dssim_final']).all())
+
+    def test_unscorable_grids_preserve_with_default_ordering_across_snapshots(self):
+        grids = [
+            ((1, 2, 16, 1), ('yh_sub01', 'xh_sub01')),
+            ((1, 2, 1), ('scalar_axis',)),
+        ]
+        for policy in ('dssim_override', 'dssim_backoff'):
+            for shape, horizontal in grids:
+                with self.subTest(policy=policy, horizontal=horizontal):
+                    ds = OceanDataset('z_l', shape, horizontal)
+                    ds.data.flat[0] = -0.0
+                    ds.data.flat[1] = np.nan
+                    processor = self.processor(
+                        default_ordering=True, cap_policy=policy,
+                        max_shave_bits=4, real_info_eval_freq=2)
+                    self.assertTrue(processor.use_natural_ordering)
+                    with patch.object(real_info, 'pick_bits_to_shave_binary_search') as select, \
+                            patch.object(real_info, 'shave') as shave, \
+                            patch.object(processor, 'get_natural_ordering') as ordering:
+                        bits = [0, 0]
+                        for timestep in range(3):
+                            output, bits = processor.shave_data(
+                                ds.data, ds, 'thetao', list(ds.dims), bits, timestep)
+                            np.testing.assert_array_equal(output.view('uint32'), ds.data.view('uint32'))
+                            np.testing.assert_array_equal(bits, [0, 0])
+                            np.testing.assert_array_equal(processor.last_quality['ri_recommended_bits'], [-1, -1])
+                            np.testing.assert_array_equal(
+                                processor.last_quality['shave_decision'],
+                                [QUALITY_DECISIONS['unscorable_preserved']] * 2)
+                            self.assertTrue(np.isnan(processor.last_quality['dssim_candidate']).all())
+                            if policy == 'dssim_backoff':
+                                self.assertTrue(np.isnan(processor.last_quality['dssim_final']).all())
+                                np.testing.assert_array_equal(processor.last_quality['dssim_evaluations'], [0, 0])
+                    select.assert_not_called()
+                    shave.assert_not_called()
+                    ordering.assert_not_called()
+
+    def test_mom6_error_policy_and_scorable_ordering_are_unchanged(self):
+        thin = OceanDataset('z_l', (1, 2, 16, 1), ('yh_sub01', 'xh_sub01'))
+        processor = self.processor(default_ordering=True, dssim_unscorable='error')
+        with self.assertRaisesRegex(ValueError, 'more than ten cells'):
+            processor.shave_data(thin.data, thin, 'thetao', list(thin.dims), [0, 0], 0)
+
+        grid = OceanDataset()
+        processor = self.processor(default_ordering=True)
+        with self.assertRaisesRegex(ValueError, 'use_natural_ordering: false'):
+            processor.shave_data(grid.data, grid, 'thetao', list(grid.dims), [0, 0], 0)
 
     def test_unscorable_reference_preserves_original_including_nan_bits(self):
         processor = self.processor()
