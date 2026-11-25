@@ -85,6 +85,41 @@ class RealInfoTimingTests(unittest.TestCase):
         self.assertEqual(phases['shave']['calls'], 0)
         self.scorer.score.assert_not_called()
 
+    def test_backoff_pairs_cached_counts_with_spatially_ordered_data(self):
+        self.processor.cap_policy = 'dssim_backoff'
+        self.processor.use_natural_ordering = True
+        coordinates = {'lon': np.arange(8)[::-1], 'lat': np.arange(8)}
+        self.dataset.get_var_vals.side_effect = lambda name: coordinates[name]
+        self.search.side_effect = lambda data, *args, **kwargs: (8, data + 8)
+        self.direct.side_effect = lambda data, length, count, config: data + count
+
+        def score(source, candidate, attrs=None):
+            return 1.0 if np.max(candidate - source) <= 3 else .99
+
+        self.scorer.score.side_effect = score
+        output, counts = self.call()
+        np.testing.assert_array_equal(counts, [3, 3])
+        np.testing.assert_array_equal(output, self.data + 3)
+        np.testing.assert_array_equal(self.processor.last_quality['ri_recommended_bits'], [8, 8])
+        np.testing.assert_array_equal(
+            self.processor.last_quality['shave_decision'],
+            [processor_module.QUALITY_DECISIONS['backoff_accepted']] * 2)
+        np.testing.assert_array_equal(self.processor.last_quality['dssim_evaluations'], [5, 5])
+        for call in self.scorer.score.call_args_list:
+            source = call.args[0]
+            self.assertTrue(any(np.array_equal(source, self.data[0, level]) for level in range(2)))
+
+        self.scorer.score.reset_mock()
+        output, counts = self.processor.shave_data(
+            self.data, self.dataset, 'U', ['time', 'lev', 'ncol'], counts, 1)
+        np.testing.assert_array_equal(counts, [3, 3])
+        np.testing.assert_array_equal(output, self.data + 3)
+        np.testing.assert_array_equal(self.processor.last_quality['ri_recommended_bits'], [8, 8])
+        np.testing.assert_array_equal(
+            self.processor.last_quality['shave_decision'],
+            [processor_module.QUALITY_DECISIONS['cached']] * 2)
+        self.scorer.score.assert_not_called()
+
     def test_fixed_and_bypassed_calls_do_not_count_selection_or_dssim(self):
         self.processor.cap_policy = 'hard'
         self.processor.n_bits_to_shave_default = 3

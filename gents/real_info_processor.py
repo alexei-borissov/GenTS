@@ -9,6 +9,7 @@ import hashlib
 import logging
 import math
 from contextlib import contextmanager
+from dataclasses import dataclass
 from time import perf_counter
 import numpy as np
 import sys
@@ -27,6 +28,27 @@ QUALITY_DECISIONS = {"within_cap": 0, "override_accepted": 1,
                      "cap_fallback": 2, "invalid_score_fallback": 3,
                      "ri_accepted": 4, "backoff_accepted": 5, "zero_fallback": 6,
                      "cached": 7, "unscorable_preserved": 8}
+
+
+@dataclass
+class _ShaveState:
+    variable: str
+    timestep: int
+    level_index: int
+    n_levels: int
+    cap: Optional[int]
+    physical_maximum: int
+    reevaluate: bool
+    override: bool
+    backoff: bool
+    recommendations: Optional[np.ndarray]
+    scorer: Any
+    score_attrs: Any
+
+    @property
+    def quality_enabled(self):
+        return self.override or self.backoff
+
 
 def prod(iterable):
     """
@@ -338,37 +360,9 @@ class RealInfoProcessor:
             self.last_timing = {'mode': self._timing_mode, 'seconds': elapsed, 'failed': failed,
                                 'phases': copy.deepcopy(self._timing_phases)}
 
-    def _shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
-        """
-        Apply real information-based bit shaving to input data.
-        
-        Shaves least significant bits from floating-point data while preserving
-        information content based on the configured tolerance.
-        If shave_bits is configured, shave that many bits without searching.
-        
-        :param input_data: Input data array to be shaved
-        :param input_dataset: Dataset object containing metadata (must have get_var_dtype method)
-        :param variable: Name of the variable being processed
-        :param dims: Dimensions of the input data
-        :param timestep: Current timestep
-        :return: Shaved data array (or original data if shaving is disabled or data is non-float)
-        """
-
-        # If we're going to be shaving data it must be on a per-snapshot basis. 
-        # Note: if parameter isn't passed, it is assumed a time-independent variable is passed in, hence no need to check.
-        assert(time_chunk_size == 1) 
-
-        input_dtype = input_dataset.get_var_dtype(variable)
-        self._timing_dtype = str(np.dtype(input_dtype))
-
-        level_index = -1
-        for dimension in LEVEL_DIMENSIONS:
-            if dimension in dims:
-                level_index = dims.index(dimension)
-                break
-
-        if not self.real_info_flag or not self.is_float_type(input_dtype):
-            return input_data, np.zeros(input_data.shape[level_index] if level_index != -1 else 1, dtype=np.int32)
+    def _resolve_shave_state(self, input_data, input_dataset, variable, dims,
+                             timestep, input_dtype, level_index):
+        """Resolve per-snapshot selection and quality policy state."""
         backoff = self.cap_policy == 'dssim_backoff'
         self._timing_mode = ('fixed' if self.n_bits_to_shave_default != -1 else
                              'selection' if timestep % self.real_info_eval_freq == 0 else 'cached')
@@ -382,12 +376,9 @@ class RealInfoProcessor:
         physical_maximum = 63 if self.fixed_point else np.finfo(input_dtype).nmant
         if cap is None and self.n_bits_to_shave_default > physical_maximum:
             raise ValueError(f"shave_bits for {variable} exceeds the representation limit {physical_maximum}")
-        result = np.zeros(np.shape(input_data), dtype=input_dtype)
-
-        n_levels = 1 # Default to 1 if no level dimension is present
-        if level_index != -1:
-            n_levels = input_data.shape[level_index]
+        n_levels = input_data.shape[level_index] if level_index != -1 else 1
         reevaluate = timestep % self.real_info_eval_freq == 0
+        recommendations = None
         if quality_enabled:
             cached = self._ri_recommendations.get(variable)
             if timestep == 0 or cached is None or cached.shape != (n_levels,):
@@ -401,138 +392,153 @@ class RealInfoProcessor:
             with self._time_phase('dssim_prepare'):
                 scorer = self._prepare_dssim(input_dataset, dims, input_data.shape, level_index)
         score_attrs = input_dataset.get_var_attrs(variable) if scorer is not None else None
+        return _ShaveState(variable, timestep, level_index, n_levels, cap, physical_maximum,
+                           reevaluate, override, backoff, recommendations, scorer, score_attrs)
 
-        if quality_enabled:
-            self.last_quality = {'ri_recommended_bits': np.zeros(n_levels, dtype=np.int32),
-                                 'dssim_candidate': np.full(n_levels, np.nan),
-                                 'shave_decision': np.zeros(n_levels, dtype=np.int8)}
-            if backoff:
-                self.last_quality.update(dssim_final=np.full(n_levels, np.nan),
-                                         dssim_evaluations=np.zeros(n_levels, dtype=np.int32))
-            unscorable = scorer is not None and getattr(scorer, 'scorable', True) is False
-            cached_preservation = backoff and not reevaluate and np.all(recommendations == -1)
-            if unscorable or cached_preservation:
-                # Scalars and thin sections have no valid cropped 2D score.
-                self.last_quality['ri_recommended_bits'].fill(-1)
-                self.last_quality['shave_decision'].fill(QUALITY_DECISIONS['unscorable_preserved'])
-                self._ri_recommendations[variable] = np.full(n_levels, -1, dtype=np.int32)
-                self._timing_mode = 'preserve'
-                return input_data, np.zeros(n_levels, dtype=np.int32)
+    def _initialize_quality(self, state):
+        """Initialize diagnostics and report whether the whole snapshot is preserved."""
+        if not state.quality_enabled:
+            return False
+        self.last_quality = {'ri_recommended_bits': np.zeros(state.n_levels, dtype=np.int32),
+                             'dssim_candidate': np.full(state.n_levels, np.nan),
+                             'shave_decision': np.zeros(state.n_levels, dtype=np.int8)}
+        if state.backoff:
+            self.last_quality.update(dssim_final=np.full(state.n_levels, np.nan),
+                                     dssim_evaluations=np.zeros(state.n_levels, dtype=np.int32))
+        unscorable = state.scorer is not None and getattr(state.scorer, 'scorable', True) is False
+        cached_preservation = (state.backoff and not state.reevaluate
+                               and np.all(state.recommendations == -1))
+        if unscorable or cached_preservation:
+            self.last_quality['ri_recommended_bits'].fill(-1)
+            self.last_quality['shave_decision'].fill(QUALITY_DECISIONS['unscorable_preserved'])
+            self._ri_recommendations[state.variable] = np.full(state.n_levels, -1, dtype=np.int32)
+            self._timing_mode = 'preserve'
+            return True
+        return False
 
-        # Preparing a new DSSIM grid clears the spatial permutation.
-        if self.use_natural_ordering and (len(self.natural_order) == 0):
-            self.get_natural_ordering(input_data, input_dataset)
-
-        if self.real_info_flag and self.is_float_type(input_dtype):
-            self.bits_to_shave = np.asarray(bits_shaved, dtype=np.int32).copy()
-            if self.bits_to_shave.shape != (n_levels,):
-                raise ValueError(f"Expected {n_levels} previous bit counts for {variable}")
-            for i in range(n_levels):
-                reshape_dims = input_data.shape
-                idx = []
-                if level_index == -1:
-                    flat_array = np.asarray(input_data).flatten()
-                    if self.use_natural_ordering:
-                        flat_array = flat_array[self.natural_order]
-                else:
-                    # extract a flattened array of the i-th level.
-                    idx = [slice(None)] * input_data.ndim
-                    idx[level_index] = i
-                    subarray = input_data[tuple(idx)]
-                    reshape_dims = subarray.shape
-                    flat_array = np.asarray(subarray).flatten()
-                    if self.use_natural_ordering:
-                        flat_array = flat_array[self.natural_order]
-                    
-                if prod(reshape_dims) != len(flat_array):
-                    raise ValueError(
-                        f"Spatial ordering for {variable}, timestep {timestep}, level {i}: "
-                        f"expected {prod(reshape_dims)} values for shape {reshape_dims}, "
-                        f"got {len(flat_array)}."
-                    )
-
-                shave_tolerance = self.real_info_tol
-
-                if variable in self.real_info_per_variable:
-                    shave_tolerance = self.real_info_per_variable[variable]
-
-                previous = int(recommendations[i] if override else self.bits_to_shave[i])
-                limit = physical_maximum if override or cap is None else cap
-                previous = max(0, min(previous, limit))
-                if self.n_bits_to_shave_default == -1:
-                    if reevaluate:
-                        options = {'max_shave_bits': physical_maximum} if quality_enabled else ({} if cap is None else {'max_shave_bits': cap})
-                        with self._time_phase('bit_selection'):
-                            self.bits_to_shave[i], tmp_data = real_info.pick_bits_to_shave_binary_search(
-                                flat_array, len(flat_array), shave_tolerance, previous,
-                                self.real_info_config_path, **options)
-                    else:
-                        self.bits_to_shave[i] = previous
-                        with self._time_phase('shave'):
-                            tmp_data = (flat_array.copy() if backoff and previous == 0 else
-                                        real_info.shave(flat_array, len(flat_array), previous, self.real_info_config_path))
-                else:
-                    self.bits_to_shave[i] = min(self.n_bits_to_shave_default, limit)
-                    with self._time_phase('shave'):
-                        tmp_data = real_info.shave(flat_array, len(flat_array), int(self.bits_to_shave[i]), self.real_info_config_path)
-
-                if override:
-                    recommended = int(self.bits_to_shave[i])
-                    recommendations[i] = recommended
-                    self.last_quality['ri_recommended_bits'][i] = recommended
-                    if recommended > cap:
-                        # The score is spatial: undo the RI permutation before regridding.
-                        source = flat_array[self.permute_order] if self.use_natural_ordering else flat_array
-                        candidate = tmp_data[self.permute_order] if self.use_natural_ordering else tmp_data
-                        with self._time_phase('dssim_score'):
-                            score = scorer.score(source, candidate, attrs=score_attrs)
-                        self.last_quality['dssim_candidate'][i] = score
-                        if np.isfinite(score) and score > self.dssim_threshold:
-                            decision = 'override_accepted'
-                        else:
-                            decision = 'cap_fallback' if np.isfinite(score) else 'invalid_score_fallback'
-                            self.bits_to_shave[i] = cap
-                            with self._time_phase('shave'):
-                                tmp_data = real_info.shave(flat_array, len(flat_array), cap, self.real_info_config_path)
-                            if not np.isfinite(score):
-                                logger.warning("Invalid DSSIM score for %s, timestep %s, level %s; using cap %s",
-                                               variable, timestep, i, cap)
-                        self.last_quality['shave_decision'][i] = QUALITY_DECISIONS[decision]
-
-                elif backoff and reevaluate:
-                    recommended = int(self.bits_to_shave[i])
-                    recommendations[i] = recommended
-                    count, tmp_data, initial, final, evaluations, decision = self._dssim_backoff(
-                        flat_array, tmp_data, recommended, scorer, score_attrs)
-                    self.bits_to_shave[i] = count
-                    self.last_quality['ri_recommended_bits'][i] = recommended
-                    self.last_quality['dssim_candidate'][i] = initial
-                    self.last_quality['dssim_final'][i] = final
-                    self.last_quality['dssim_evaluations'][i] = evaluations
-                    self.last_quality['shave_decision'][i] = QUALITY_DECISIONS[decision]
-
-                elif backoff:
-                    self.last_quality['ri_recommended_bits'][i] = recommendations[i]
-                    self.last_quality['shave_decision'][i] = QUALITY_DECISIONS['cached']
-
-                if prod(reshape_dims) != len(tmp_data):
-                    raise ValueError(
-                        f"Shaved data for {variable}, timestep {timestep}, level {i}: "
-                        f"expected {prod(reshape_dims)} values for shape {reshape_dims}, "
-                        f"got {len(tmp_data)}."
-                    )
-                if level_index == -1:
-                    if self.use_natural_ordering:
-                        result = tmp_data[self.permute_order].reshape(reshape_dims)
-                    else:
-                        result = tmp_data.reshape(reshape_dims)
-                else:
-                    if self.use_natural_ordering:
-                        result[tuple(idx)] = tmp_data[self.permute_order].reshape(reshape_dims)
-                    else:
-                        result[tuple(idx)] = tmp_data.reshape(reshape_dims)
-            if quality_enabled:
-                self._ri_recommendations[variable] = recommendations
-            return result, np.asarray(self.bits_to_shave)
+    def _flatten_level(self, input_data, state, level):
+        """Flatten one level in RI order, retaining the shape and output index."""
+        index = [slice(None)] * input_data.ndim
+        if state.level_index != -1:
+            index[state.level_index] = level
+            subarray = input_data[tuple(index)]
         else:
-            return input_data, [np.int32(0)]
+            subarray = input_data
+        shape = subarray.shape
+        flat = np.asarray(subarray).flatten()
+        if self.use_natural_ordering:
+            flat = flat[self.natural_order]
+        if prod(shape) != len(flat):
+            raise ValueError(
+                f"Spatial ordering for {state.variable}, timestep {state.timestep}, level {level}: "
+                f"expected {prod(shape)} values for shape {shape}, got {len(flat)}."
+            )
+        return flat, shape, tuple(index)
+
+    def _select_level(self, flat, state, level):
+        """Select or reuse a count and return the candidate matching it."""
+        previous = int(state.recommendations[level] if state.override else self.bits_to_shave[level])
+        limit = state.physical_maximum if state.override or state.cap is None else state.cap
+        previous = max(0, min(previous, limit))
+        if self.n_bits_to_shave_default == -1:
+            if state.reevaluate:
+                options = ({'max_shave_bits': state.physical_maximum} if state.quality_enabled else
+                           ({} if state.cap is None else {'max_shave_bits': state.cap}))
+                tolerance = self.real_info_per_variable.get(state.variable, self.real_info_tol)
+                with self._time_phase('bit_selection'):
+                    self.bits_to_shave[level], candidate = real_info.pick_bits_to_shave_binary_search(
+                        flat, len(flat), tolerance, previous, self.real_info_config_path, **options)
+                return candidate
+            self.bits_to_shave[level] = previous
+            with self._time_phase('shave'):
+                return (flat.copy() if state.backoff and previous == 0 else
+                        real_info.shave(flat, len(flat), previous, self.real_info_config_path))
+
+        self.bits_to_shave[level] = min(self.n_bits_to_shave_default, limit)
+        with self._time_phase('shave'):
+            return real_info.shave(flat, len(flat), int(self.bits_to_shave[level]), self.real_info_config_path)
+
+    def _apply_quality_policy(self, flat, candidate, state, level):
+        """Apply DSSIM policy and record the per-level decision and scores."""
+        if state.override:
+            recommended = int(self.bits_to_shave[level])
+            state.recommendations[level] = recommended
+            self.last_quality['ri_recommended_bits'][level] = recommended
+            if recommended > state.cap:
+                source = flat[self.permute_order] if self.use_natural_ordering else flat
+                spatial_candidate = candidate[self.permute_order] if self.use_natural_ordering else candidate
+                with self._time_phase('dssim_score'):
+                    score = state.scorer.score(source, spatial_candidate, attrs=state.score_attrs)
+                self.last_quality['dssim_candidate'][level] = score
+                if np.isfinite(score) and score > self.dssim_threshold:
+                    decision = 'override_accepted'
+                else:
+                    decision = 'cap_fallback' if np.isfinite(score) else 'invalid_score_fallback'
+                    self.bits_to_shave[level] = state.cap
+                    with self._time_phase('shave'):
+                        candidate = real_info.shave(flat, len(flat), state.cap, self.real_info_config_path)
+                    if not np.isfinite(score):
+                        logger.warning("Invalid DSSIM score for %s, timestep %s, level %s; using cap %s",
+                                       state.variable, state.timestep, level, state.cap)
+                self.last_quality['shave_decision'][level] = QUALITY_DECISIONS[decision]
+        elif state.backoff and state.reevaluate:
+            recommended = int(self.bits_to_shave[level])
+            state.recommendations[level] = recommended
+            count, candidate, initial, final, evaluations, decision = self._dssim_backoff(
+                flat, candidate, recommended, state.scorer, state.score_attrs)
+            self.bits_to_shave[level] = count
+            self.last_quality['ri_recommended_bits'][level] = recommended
+            self.last_quality['dssim_candidate'][level] = initial
+            self.last_quality['dssim_final'][level] = final
+            self.last_quality['dssim_evaluations'][level] = evaluations
+            self.last_quality['shave_decision'][level] = QUALITY_DECISIONS[decision]
+        elif state.backoff:
+            self.last_quality['ri_recommended_bits'][level] = state.recommendations[level]
+            self.last_quality['shave_decision'][level] = QUALITY_DECISIONS['cached']
+        return candidate
+
+    def _restore_level(self, candidate, shape, state, level):
+        """Validate a candidate and restore the original spatial ordering."""
+        if prod(shape) != len(candidate):
+            raise ValueError(
+                f"Shaved data for {state.variable}, timestep {state.timestep}, level {level}: "
+                f"expected {prod(shape)} values for shape {shape}, got {len(candidate)}."
+            )
+        if self.use_natural_ordering:
+            candidate = candidate[self.permute_order]
+        return candidate.reshape(shape)
+
+    def _shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray,
+                    bits_shaved: np.ndarray, timestep: int, time_chunk_size=1, n_bits_to_shave=-1):
+        """Shave one snapshot and return its data and per-level bit counts."""
+        assert(time_chunk_size == 1)
+        input_dtype = input_dataset.get_var_dtype(variable)
+        self._timing_dtype = str(np.dtype(input_dtype))
+        level_index = next((dims.index(dim) for dim in LEVEL_DIMENSIONS if dim in dims), -1)
+        n_levels = input_data.shape[level_index] if level_index != -1 else 1
+        if not self.real_info_flag or not self.is_float_type(input_dtype):
+            return input_data, np.zeros(n_levels, dtype=np.int32)
+
+        state = self._resolve_shave_state(
+            input_data, input_dataset, variable, dims, timestep, input_dtype, level_index)
+        result = np.zeros(np.shape(input_data), dtype=input_dtype)
+        if self._initialize_quality(state):
+            return input_data, np.zeros(n_levels, dtype=np.int32)
+
+        if self.use_natural_ordering and len(self.natural_order) == 0:
+            self.get_natural_ordering(input_data, input_dataset)
+        self.bits_to_shave = np.asarray(bits_shaved, dtype=np.int32).copy()
+        if self.bits_to_shave.shape != (n_levels,):
+            raise ValueError(f"Expected {n_levels} previous bit counts for {variable}")
+        for level in range(n_levels):
+            flat, shape, index = self._flatten_level(input_data, state, level)
+            candidate = self._select_level(flat, state, level)
+            candidate = self._apply_quality_policy(flat, candidate, state, level)
+            restored = self._restore_level(candidate, shape, state, level)
+            if level_index == -1:
+                result = restored
+            else:
+                result[index] = restored
+        if state.quality_enabled:
+            self._ri_recommendations[variable] = state.recommendations
+        return result, np.asarray(self.bits_to_shave)
