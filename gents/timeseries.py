@@ -16,6 +16,7 @@ from gents.mhfdataset import MHFDataset
 from gents.datastore import GenTSDataStore
 from gents.utils import get_version, LOG_LEVEL_IO_WARNING, ProgressBar
 from gents.real_info_processor import RealInfoProcessor, QUALITY_DECISIONS
+from gents.dimensions import LEVEL_DIMENSIONS
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import traceback
 import logging
@@ -171,7 +172,7 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
 
             n_levels = 1
             for index, dim in enumerate(var_dims):
-                if dim in ("lev", "ilev", "zl", "zi"):
+                if dim in LEVEL_DIMENSIONS:
                     n_levels = var_shape[index]
 
             bits_shaved = []
@@ -222,14 +223,14 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
             if quality_rows:
                 backoff = real_info_processor.cap_policy == 'dssim_backoff'
                 diagnostics = [
-                    ("ri_recommended_bits", "i4", "RI count before the DSSIM fallback decision"),
-                    ("dssim_candidate", "f8", "Initial RI candidate score; NaN when cached" if backoff else
+                    ("ri_recommended_bits", "i4", "RI count before DSSIM fallback; -1 when selection is bypassed"),
+                    ("dssim_candidate", "f8", "Initial RI candidate score; NaN when not evaluated" if backoff else
                      "Above-cap candidate score; NaN when not evaluated"),
                     ("shave_decision", "i1", "DSSIM selection decision"),
                 ]
                 if backoff:
                     diagnostics.extend([
-                        ("dssim_final", "f8", "Verified DSSIM score of the written level; NaN when cached"),
+                        ("dssim_final", "f8", "Verified DSSIM score of the written level; NaN when not scored"),
                         ("dssim_evaluations", "i4", "DSSIM calls including initial, zero and binary-search trials"),
                     ])
                 for name, dtype, description in diagnostics:
@@ -243,6 +244,7 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                         diagnostic.setncattr("flag_meanings", " ".join(QUALITY_DECISIONS))
                 var_data.setncattr("cap_policy", real_info_processor.cap_policy)
                 var_data.setncattr("dssim_threshold", real_info_processor.dssim_threshold)
+                var_data.setncattr("dssim_unscorable", real_info_processor.dssim_unscorable)
                 var_data.setncattr("dssim_pass_rule", "finite score greater than or equal to threshold" if backoff
                                   else "finite score strictly greater than threshold")
                 var_data.setncattr("max_shave_bits_role", "ignored_RI_recommendation_is_search_upper_bound" if backoff
@@ -519,6 +521,13 @@ class TSCollection:
 
             primary_vars = self.__hf_collection[hf_paths[0]].get_primary_variables()
             secondary_vars = self.__hf_collection[hf_paths[0]].get_secondary_variables()
+            mom6_section = '.mom6.h.' in str(hf_paths[0]) and not str(hf_paths[0]).endswith('.nc')
+            if mom6_section:
+                # Tracer and transport variables can occupy disjoint section
+                # tiles. Select every field, then give each only its own files.
+                primary_vars = list(dict.fromkeys(
+                    name for path in hf_paths
+                    for name in self.__hf_collection[path].get_primary_variables()))
             time_format = get_timestamp_format(self.__hf_collection.get_timestep_delta(hf_paths[0]), **strfrmt_kwargs)
             
             times = []
@@ -544,11 +553,16 @@ class TSCollection:
 
             if len(primary_vars) > 0:
                 for var in primary_vars:
+                    variable_paths = ([path for path in hf_paths
+                                       if var in self.__hf_collection[path].get_primary_variables()]
+                                      if mom6_section else hf_paths)
+                    variable_secondary = (self.__hf_collection[variable_paths[0]].get_secondary_variables()
+                                          if mom6_section else secondary_vars)
                     orders.append({
-                        "hf_paths": hf_paths,
+                        "hf_paths": variable_paths,
                         "ts_path_template": ts_path_template[:-1],
                         "primary_var": var,
-                        "secondary_vars": secondary_vars,
+                        "secondary_vars": variable_secondary,
                         "ts_string": timestamp_str
                     })
             else:
@@ -871,15 +885,16 @@ class TSCollection:
         if optimize:
             order_index_merge_map = {}
             for index, order in enumerate(self.__orders):
-                first_hf_path = order["hf_paths"][0]
-                if first_hf_path in order_index_merge_map:
-                    order_index_merge_map[first_hf_path].append(index)
+                # Sharing a first tile does not imply identical source tiles.
+                source_paths = tuple(order["hf_paths"])
+                if source_paths in order_index_merge_map:
+                    order_index_merge_map[source_paths].append(index)
                 else:
-                    order_index_merge_map[first_hf_path] = [index]
+                    order_index_merge_map[source_paths] = [index]
             
             batched_index_lists = []
-            for first_hf_path in order_index_merge_map:
-                indices = order_index_merge_map[first_hf_path]
+            for source_paths in order_index_merge_map:
+                indices = order_index_merge_map[source_paths]
                 chunked_indices = [indices[i:i+optimize_batch_n] for i in range(0, len(indices), optimize_batch_n)]
                 for index_list in chunked_indices:
                     batched_index_lists.append(index_list)

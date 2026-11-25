@@ -250,6 +250,8 @@ import yaml
 from pathlib import Path
 from typing import Any, Optional
 
+from gents.dimensions import LEVEL_DIMENSIONS
+
 # Add path to access the real_info module from real-information package
 sys.path.insert(1, str(Path(__file__).parent.parent.parent / 'install' / 'real-information'))
 import real_info
@@ -258,7 +260,7 @@ logger = logging.getLogger(__name__)
 QUALITY_DECISIONS = {"within_cap": 0, "override_accepted": 1,
                      "cap_fallback": 2, "invalid_score_fallback": 3,
                      "ri_accepted": 4, "backoff_accepted": 5, "zero_fallback": 6,
-                     "cached": 7}
+                     "cached": 7, "unscorable_preserved": 8}
 
 def prod(iterable):
     """
@@ -300,6 +302,9 @@ class RealInfoProcessor:
         if self.cap_policy not in ('hard', 'dssim_override', 'dssim_backoff'):
             raise ValueError("cap_policy must be hard, dssim_override, or dssim_backoff")
         self.dssim_threshold = config.get('dssim_threshold', 0.995)
+        self.dssim_unscorable = config.get('dssim_unscorable', 'error')
+        if self.dssim_unscorable not in ('error', 'preserve'):
+            raise ValueError("dssim_unscorable must be error or preserve")
         if (isinstance(self.dssim_threshold, bool) or not isinstance(self.dssim_threshold, (int, float)) or
                 not math.isfinite(self.dssim_threshold) or not 0 <= self.dssim_threshold <= 1):
             raise ValueError("dssim_threshold must be finite and between 0 and 1")
@@ -374,7 +379,18 @@ class RealInfoProcessor:
         spatial = [name for index, name in enumerate(dims)
                    if name != 'time' and index != level_index]
         if spatial != ['ncol']:
-            raise ValueError("DSSIM policies currently require spatial dimension ncol")
+            from gents.spatial_quality import MOM6DSSIMScorer
+            shape = tuple(input_shape[dims.index(name)] for name in spatial)
+            key = ('native_mom6', tuple(spatial), shape)
+            if self._quality_scorer is None or key != self._quality_grid_key:
+                scorer = MOM6DSSIMScorer(spatial, shape)
+                if not scorer.scorable and self.dssim_unscorable == 'error':
+                    raise ValueError("DSSIM requires spatial dimension ncol or a MOM6 grid "
+                                     "with more than ten cells on each horizontal axis")
+                if self.use_natural_ordering:
+                    raise ValueError("MOM6 DSSIM requires use_natural_ordering: false")
+                self._quality_scorer, self._quality_grid_key = scorer, key
+            return self._quality_scorer
         try:
             latitude, longitude = (np.asarray(dataset.get_var_vals(name)) for name in ('lat', 'lon'))
         except (KeyError, AttributeError) as error:
@@ -440,6 +456,8 @@ class RealInfoProcessor:
             best = original.copy()
         best_score = score(best)
         if not passes(best_score):
+            if self.dssim_unscorable == 'preserve':
+                return 0, best, initial_score, best_score, evaluations, 'unscorable_preserved'
             raise ValueError("Unshaved reference does not meet the DSSIM threshold; "
                              "cannot establish a passing zero-bit fallback")
         low, high = 0, recommended
@@ -578,7 +596,7 @@ class RealInfoProcessor:
         self._timing_dtype = str(np.dtype(input_dtype))
 
         level_index = -1
-        for dimension in ("lev", "ilev", "zl", "zi"):
+        for dimension in LEVEL_DIMENSIONS:
             if dimension in dims:
                 level_index = dims.index(dimension)
                 break
@@ -629,6 +647,13 @@ class RealInfoProcessor:
             if backoff:
                 self.last_quality.update(dssim_final=np.full(n_levels, np.nan),
                                          dssim_evaluations=np.zeros(n_levels, dtype=np.int32))
+            if scorer is not None and getattr(scorer, 'scorable', True) is False:
+                # Scalars and thin sections have no valid cropped 2D score.
+                self.last_quality['ri_recommended_bits'].fill(-1)
+                self.last_quality['shave_decision'].fill(QUALITY_DECISIONS['unscorable_preserved'])
+                self._ri_recommendations[variable] = np.full(n_levels, -1, dtype=np.int32)
+                self._timing_mode = 'preserve'
+                return input_data, np.zeros(n_levels, dtype=np.int32)
         if self.real_info_flag and self.is_float_type(input_dtype):
             self.bits_to_shave = np.asarray(bits_shaved, dtype=np.int32).copy()
             if self.bits_to_shave.shape != (n_levels,):

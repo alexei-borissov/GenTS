@@ -3,36 +3,66 @@ from pathlib import Path
 from gents.meta import get_attributes, get_time_variables_names
 from cftime import num2date
 import numpy as np
+import re
+
+
+def fragment_dimension_pairs(reference, fragment, variable):
+    """Match a field's tile dimensions to its reference dimensions by position.
+
+    MOM6 section subset suffixes are local to a tile: xh_sub03 in one tile
+    may be xh_sub02 in the next. Preserve staggering and check the declared
+    global decomposition bounds when accepting these aliases.
+    """
+    canonical = reference[variable].dimensions
+    local = fragment[variable].dimensions
+    if len(canonical) != len(local):
+        raise ValueError(f"Incompatible tile dimension count for {variable}: {canonical} vs {local}")
+    for target, source in zip(canonical, local):
+        if target == source:
+            continue
+        target_axis = re.fullmatch(r'([xy][hq])_sub\d+', target)
+        source_axis = re.fullmatch(r'([xy][hq])_sub\d+', source)
+        if not target_axis or not source_axis or target_axis[1] != source_axis[1]:
+            raise ValueError(f"Incompatible tile dimensions for {variable}: {target} vs {source}")
+        if target in reference.variables and source in fragment.variables:
+            target_bounds = getattr(reference[target], 'domain_decomposition', None)
+            source_bounds = getattr(fragment[source], 'domain_decomposition', None)
+            if target_bounds is not None and source_bounds is not None:
+                if not np.array_equal(np.asarray(target_bounds)[:2], np.asarray(source_bounds)[:2]):
+                    raise ValueError(f"Incompatible global tile bounds for {variable}: {target} vs {source}")
+    return tuple(zip(canonical, local))
 
 
 def get_concat_coords(hf_datasets):
     """
     Builds a combined coordinate map across all datasets in a spatially fragmented group.
 
-    For each dimension across all open datasets:
-
-    - If the dimension has a coordinate variable, its values are merged and
-      de-duplicated with ``numpy.unique`` across all files.
-    - If there is no coordinate variable, a 0-indexed integer range matching
-      the dimension size is used.
+    Match dimensions through each field, allowing tile-local MOM6 subset
+    aliases, then merge coordinates under the first tile's dimension names.
+    Read each local coordinate only once per tile. Dimensions unused by fields
+    are merged by their original names. Missing coordinates use integer indices.
 
     :param hf_datasets: List of open ``netCDF4.Dataset`` objects from the group.
     :type hf_datasets: list[netCDF4.Dataset]
     :returns: Dictionary mapping dimension names to their combined coordinate arrays.
     :rtype: dict
     """
-    dim_coords = {}
-
+    reference = hf_datasets[0]
+    fields = [name for name, var in reference.variables.items()
+              if not (name in reference.dimensions and var.dimensions == (name,))]
+    active = {dim for name in fields for dim in reference[name].dimensions}
+    coordinates = {dim: [] for dim in reference.dimensions}
     for ds in hf_datasets:
-        for dim in ds.dimensions:
-            if dim in ds.variables and dim in dim_coords:
-                dim_coords[dim] = np.unique(np.concat([ds[dim][:], dim_coords[dim]]))
-            elif dim in ds.variables:
-                dim_coords[dim] = ds[dim][:]
-            else:
-                dim_coords[dim] = np.arange(ds.dimensions[dim].size)
-
-    return dim_coords
+        pairs = {pair for name in fields if name in ds.variables
+                 for pair in fragment_dimension_pairs(reference, ds, name)}
+        pairs.update((dim, dim) for dim in reference.dimensions if dim not in active and dim in ds.dimensions)
+        local_coords = {}
+        for canonical, local in sorted(pairs):
+            if local not in local_coords:
+                local_coords[local] = (np.asarray(ds[local][:]) if local in ds.variables
+                                       else np.arange(ds.dimensions[local].size))
+            coordinates[canonical].append(local_coords[local])
+    return {dim: np.unique(np.concatenate(values)) for dim, values in coordinates.items()}
 
 
 class MHFDataset:
@@ -274,23 +304,21 @@ class MHFDataset:
                         hf_data_fragment = hf_data[var_name][:]
                     
                     index_ranges = []
-                    for dim_index, dim in enumerate(hf_data[var_name].dimensions):
-                        if dim == self.__time_name:
-                            index_ranges.append(time_index)
-                        elif dim in hf_data.variables:
-                            dim_vals = hf_data[dim][:]
-                            lower_index = np.where(np.min(dim_vals) == self.__data_coords[dim])[0][0]
-                            upper_index = np.where(np.max(dim_vals) == self.__data_coords[dim])[0][0]
-                            if lower_index == upper_index:
-                                index_ranges.append(lower_index)
-                            else:
-                                index_ranges.append(slice(lower_index, upper_index+1))
-                        elif var_vals.shape[dim_index] == 1:
-                            index_ranges.append(0)
-                        else:
-                            index_ranges.append(slice(0, var_vals.shape[dim_index]))
-                    
-                    var_vals[tuple(index_ranges)] = np.squeeze(hf_data_fragment)
+                    pairs = fragment_dimension_pairs(self.__hf_datasets[0], hf_data, var_name)
+                    for canonical, local in pairs:
+                        if canonical == self.__time_name:
+                            index_ranges.append(np.array([time_index]))
+                            continue
+                        values = (np.asarray(hf_data[local][:]) if local in hf_data.variables
+                                  else np.arange(hf_data.dimensions[local].size))
+                        combined = self.__data_coords[canonical]
+                        indices = np.searchsorted(combined, values)
+                        if np.any(indices >= len(combined)) or not np.array_equal(combined[indices], values):
+                            raise ValueError(f"Tile coordinates for {var_name}/{local} are absent from {canonical}")
+                        index_ranges.append(indices)
+                    # Keep singleton axes and source ordering, including tiles
+                    # with descending or non-contiguous coordinate values.
+                    var_vals[np.ix_(*index_ranges)] = hf_data_fragment
         return var_vals
 
     def get_global_attrs(self):

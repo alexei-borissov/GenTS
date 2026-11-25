@@ -14,6 +14,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import numpy as np
 import os
 import fnmatch
+import re
 import cftime
 import warnings
 import logging
@@ -424,8 +425,9 @@ def merge_fragmented_groups(hf_groups, hf_meta_map):
     Iterates through ``hf_groups`` and separates fragmented files (identified by
     paths that do not end with ``.nc``) from standard files.  Fragmented groups
     are hashed by their non-time dimension bounds; groups sharing the same hash
-    are merged into a single entry under a new wildcard key.  Non-fragmented
-    files are passed through unchanged.
+    are merged into a single entry under a new wildcard key. MOM6 sections are
+    grouped by stream identity across all months, independently of which tile
+    occurs first in each month. Non-fragmented files are passed through unchanged.
 
     :param hf_groups: Dictionary mapping group pattern strings to lists of
         history file paths.
@@ -446,7 +448,12 @@ def merge_fragmented_groups(hf_groups, hf_meta_map):
         if init_path[-3:] == '.nc':
             new_groups[pattern] = hf_groups[pattern]
         else:
-            fragmented_groups[pattern] = hf_groups[pattern]
+            mom6_stream = re.fullmatch(r'(.+\.mom6\.h\.[^.]+)\.\d{4}-\d{2}\.nc\.\d+', init_path)
+            if mom6_stream:
+                label = mom6_stream[1] + '*'
+                new_groups.setdefault(label, []).extend(hf_groups[pattern])
+            else:
+                fragmented_groups[pattern] = hf_groups[pattern]
 
     if len(fragmented_groups) > 0:
         num_fragmented_files = sum([len(fragmented_groups[pattern]) for pattern in fragmented_groups])
@@ -456,7 +463,10 @@ def merge_fragmented_groups(hf_groups, hf_meta_map):
     for pattern in fragmented_groups:
         dims = hf_meta_map[fragmented_groups[pattern][0]].get_dim_bounds()
         dims = {variable: dims[variable] for variable in dims if variable != "time"}
-        dims_hash = str(dims)
+        # Distinct MOM6 sections can share identical bounds in their first tile.
+        # Keep stream identity when merging the months of a fragmented stream.
+        mom6_stream = re.search(r'(.*\.mom6\.h\.[^.]+)\.\d{4}-\d{2}', pattern)
+        dims_hash = (mom6_stream[1] if mom6_stream else None, str(dims))
 
         if dims_hash not in dim_hashes:
             dim_hashes[dims_hash] = []
@@ -701,7 +711,9 @@ class HFCollection:
                             times.append(ts)
                     else:
                         times.append(cftimes)
-                times = np.sort(times)
+                # Multiple spatial tiles repeat the same timestamp; those are
+                # one snapshot, not a zero-duration temporal interval.
+                times = np.unique(times)
                 if len(times) < 2:
                     raise ValueError(f"Expected time array of size 2 or greater, got {len(times)} for group with paths: {self.get_groups()[group]}")
                 for path in self.get_groups()[group]:
