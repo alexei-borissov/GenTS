@@ -14,7 +14,8 @@ requires-python = ">=3.10"
 dependencies = [
   "numpy",
   "netcdf4",
-  "cftime"
+  "cftime",
+  "PyYAML"
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

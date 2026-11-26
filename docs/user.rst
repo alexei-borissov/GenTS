@@ -244,8 +244,14 @@ above the configured cap require a finite score strictly greater than
 ``dssim_threshold``. A failed candidate falls directly to the cap. Candidates at
 or below the cap are not scored, and RI reevaluation follows ``real_info_eval_freq``.
 
+For an ``ncol`` grid, DSSIM requires matching one-dimensional ``lat(ncol)`` and
+``lon(ncol)`` coordinates. Values are CF-decoded and linearly regridded to a
+latitude/longitude grid before scoring. Natural ordering may be used for RI;
+the original spatial ordering is restored for scoring.
+
 For native MOM6 grids, DSSIM requires more than ten cells on each horizontal
-axis. Scorable grids require ``use_natural_ordering: false``. Scalars and thin
+axis. It scores the CF-decoded native horizontal grid without geographic
+regridding. Scorable grids require ``use_natural_ordering: false``. Scalars and thin
 sections cannot be scored: the default ``dssim_unscorable: error`` raises an
 error, while ``dssim_unscorable: preserve`` writes the original values with
 zero bits shaved, without requiring natural ordering to be disabled. The
@@ -256,12 +262,18 @@ To use binary backoff instead:
 .. code-block:: yaml
 
     use_real_info: true
+    mantissa_only: false
+    mask_zero: false
     fixed_point: false
     shave_bits: -1
     default_real_info: 0.99
     cap_policy: dssim_backoff
     dssim_threshold: 0.995
     real_info_eval_freq: 1
+
+Install the real-information library and the optional quality dependencies as
+described in :doc:`install`. For a scorable MOM6 grid add
+``use_natural_ordering: false`` to this configuration.
 
 Backoff evaluates RI afresh for every level at the interval specified by
 ``real_info_eval_freq`` (in snapshots, starting at snapshot zero). Between
@@ -283,10 +295,16 @@ count. Only the initial recommendation uses RI; backoff trials evaluate DSSIM.
 
 Backoff outputs retain ``ri_recommended_bits``, ``dssim_candidate`` and
 ``shave_decision`` and add ``dssim_final`` (the verified written-level score) and
-``dssim_evaluations`` (number of score calls). New decision codes are 4 for RI
-accepted, 5 for backoff accepted, 6 for zero fallback and 7 for cached counts.
-Cached snapshots retain the previous RI recommendation, store NaN scores and
-record zero DSSIM evaluations. Existing codes 0--3 keep their meanings. The
+``dssim_evaluations`` (number of score calls). Decision codes are 0 for within
+cap, 1 for override accepted, 2 for cap fallback, 3 for invalid-score fallback,
+4 for RI accepted, 5 for backoff accepted, 6 for zero fallback, 7 for cached
+counts, and 8 for unscorable-preserved results. Cached snapshots retain the
+previous RI recommendation, store NaN scores and record zero DSSIM evaluations.
+Within-cap override candidates are not scored. Preserved unscorable grids record
+``ri_recommended_bits=-1``, NaN scores and zero backoff evaluations; when a
+backoff reference score fails, the measured scores and evaluation count are
+retained even if preservation is selected. NaN also denotes an unavailable or
+nonfinite score and is not evidence that a quality threshold was met. The
 effective RI frequency is also recorded in timing
 metadata as ``effective_real_info_eval_freq``.
 

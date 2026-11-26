@@ -281,11 +281,11 @@ class RealInfoProcessor:
             return False
 
     def get_natural_ordering(self, input_data, dataset):# -> np.ndarray:
-        """
-        Reorder the input data to longitude-major order. 
-        
-        :param dataset: Input data array
-        :return: indices that would sort the data in longitude-major order
+        """Store permutations between source order and longitude-major order.
+
+        :param input_data: Snapshot (currently unused).
+        :param dataset: Dataset supplying ``lon`` and ``lat`` coordinates.
+        :return: None. Updates ``natural_order`` and its inverse ``permute_order``.
         """
 
         lon = dataset.get_var_vals("lon")
@@ -298,7 +298,27 @@ class RealInfoProcessor:
 
     
     def shave_data(self, input_data: np.ndarray, input_dataset, variable: str, dims: np.ndarray, bits_shaved: np.ndarray, timestep: int, time_chunk_size = 1, n_bits_to_shave = -1) -> (np.ndarray, np.ndarray):
-        """Time the complete shaving operation, grouped by selection mode.
+        """Shave a single snapshot and record timings by selection mode.
+
+        :param input_data: Snapshot values, including the time dimension if present.
+        :param input_dataset: Dataset providing variable dtype, attributes and
+            coordinates used for ordering and optional quality scoring.
+        :param variable: Variable name used for configuration and diagnostics.
+        :param dims: Dimension names in input array order.
+        :param bits_shaved: Previous counts, one per level (one if no level axis).
+        :param timestep: Zero-based snapshot index for the evaluation frequency.
+        :param time_chunk_size: Must be 1; multiple snapshots are not supported.
+        :param n_bits_to_shave: Retained for compatibility; selection uses the
+            configured ``shave_bits`` or constructor default instead.
+        :return: ``(values, counts)`` with values in the original shape and
+            ordering and a one-dimensional count array of length equal to the
+            number of levels, or one when there is no level dimension.
+
+        Adaptive selection runs at ``real_info_eval_freq`` intervals and uses
+        previous counts between evaluations. DSSIM policies also cache RI
+        recommendations per variable; resetting output state clears that cache.
+        Disabled real-information processing or non-floating inputs pass through
+        unchanged with zero counts.
 
         The bit_selection phase includes all trial shaves and information
         calculations within the selector. DSSIM preparation and scoring are

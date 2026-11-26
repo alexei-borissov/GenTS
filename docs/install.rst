@@ -6,7 +6,9 @@ GenTS is available for download as a Python package through the Python Package I
 PyPI
 ----
 
-Pip can be used to easily install GenTS along with all of its dependencies in any compatible Python virtual environment.
+Pip can be used to install GenTS and its Python dependencies in a compatible
+virtual environment. The real-information wrapper and native library must be
+installed separately, as described below.
 
 .. code-block:: console
 
@@ -42,6 +44,35 @@ Then, create or activate a Python virtual environment (using ``conda``, ``uv``, 
 .. code-block:: console
 
     pip install -e .
+
+Real-information and DSSIM
+-------------------------
+
+GenTS imports the real-information Python wrapper, which in turn loads its
+native ``bit_info`` library. Build and install real-information separately
+according to its ``README.md``; use an allocated compute node for significant
+builds. From its source directory, for example:
+
+.. code-block:: console
+
+    cmake -S . -B build -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$PWD/install"
+    cmake --build build --parallel 2
+    cmake --install build
+
+Put that installation prefix on ``PYTHONPATH`` so Python can import its
+``real_info.py``. The wrapper normally locates the library relative to the
+prefix; set ``REAL_INFO_LIB_PATH`` to the full shared-library path to override
+that lookup. A wrapper and library from matching builds are required. The
+workspace layout also supports an ``install/real-information`` prefix next to
+the GenTS source tree. These dependencies are needed when importing GenTS
+time-series processing, even if a particular run does not shave bits.
+
+DSSIM policies additionally require the optional quality dependencies. Install
+them with ``pip install 'gents[quality]'`` or, from the GenTS source directory,
+``pip install -e '.[quality]'``. This adds xarray, SciPy, ldcpy and Astropy.
+
+Container builds
+----------------
 
 Alternatively, you can build the Docker image and run a Python virtual environment with only GenTS and its full dependencies installed:
 

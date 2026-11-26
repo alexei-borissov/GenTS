@@ -21,7 +21,7 @@ The GenTS (Generate Time Series) is an open-source Python Package designed to si
 
 ## Installation
 
-GenTS can be installed in a Python environment using `pip`. This requires a conda, uv, or Python virtual environment for installing GenTS dependencies (namely `numpy`, `netCDF4`, and `cftime`).
+GenTS can be installed in a Python environment using `pip`. This requires a conda, uv, or Python virtual environment for installing GenTS dependencies (`numpy`, `netCDF4`, `cftime`, and `PyYAML`). Real-information processing also requires a separately installed native library; DSSIM policies need the optional `quality` dependencies. See the [installation guide](docs/install.rst).
 
 For maximum portability and to avoid environment issues, use the containerized version of GenTS.
 
