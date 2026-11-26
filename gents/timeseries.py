@@ -84,6 +84,55 @@ def check_timeseries_conform(ts_path: str):
     return True
 
 
+def _write_real_information_diagnostics(ts_ds, var_data, primary_var, bits_shaved,
+                                       quality_rows, real_info_processor,
+                                       complevel, compression):
+    bits_shaved_dim_names = ("bits_shaved_time", "levels")
+    bits_shaved_dims = bits_shaved.shape
+    for index, dim in enumerate(bits_shaved_dim_names):
+        if dim not in ts_ds.dimensions:
+            ts_ds.createDimension(dim, bits_shaved_dims[index])
+    bits_shaved_data = ts_ds.createVariable("bits_shaved",
+                                            np.int32,
+                                            bits_shaved_dim_names,
+                                            complevel=complevel,
+                                            compression=compression)
+    bits_shaved_data[:] = bits_shaved
+    if quality_rows:
+        backoff = real_info_processor.cap_policy == 'dssim_backoff'
+        diagnostics = [
+            ("ri_recommended_bits", "i4", "RI count before DSSIM fallback; -1 when selection is bypassed"),
+            ("dssim_candidate", "f8", "Initial RI candidate score; NaN when not evaluated" if backoff else
+             "Above-cap candidate score; NaN when not evaluated"),
+            ("shave_decision", "i1", "DSSIM selection decision"),
+        ]
+        if backoff:
+            diagnostics.extend([
+                ("dssim_final", "f8", "Verified DSSIM score of the written level; NaN when not scored"),
+                ("dssim_evaluations", "i4", "DSSIM calls including initial, zero and binary-search trials"),
+            ])
+        for name, dtype, description in diagnostics:
+            options = {"fill_value": np.nan} if dtype == "f8" else {}
+            diagnostic = ts_ds.createVariable(name, dtype, bits_shaved_dim_names,
+                complevel=complevel, compression=compression, **options)
+            diagnostic[:] = np.stack([row[name] for row in quality_rows])
+            diagnostic.setncattr("long_name", description)
+            if name == "shave_decision":
+                diagnostic.setncattr("flag_values", np.array(list(QUALITY_DECISIONS.values()), dtype=np.int8))
+                diagnostic.setncattr("flag_meanings", " ".join(QUALITY_DECISIONS))
+        var_data.setncattr("cap_policy", real_info_processor.cap_policy)
+        var_data.setncattr("dssim_threshold", real_info_processor.dssim_threshold)
+        var_data.setncattr("dssim_unscorable", real_info_processor.dssim_unscorable)
+        var_data.setncattr("dssim_pass_rule", "finite score greater than or equal to threshold" if backoff
+                          else "finite score strictly greater than threshold")
+        var_data.setncattr("max_shave_bits_role", "ignored_RI_recommendation_is_search_upper_bound" if backoff
+                          else "fallback_when_above_cap_candidate_fails")
+    timing = real_info_processor.timing_summary(primary_var)
+    var_data.setncattr("gents_shave_timing", json.dumps(timing, sort_keys=True))
+    if timing.get("max_shave_bits") is not None:
+        var_data.setncattr("max_shave_bits", timing["max_shave_bits"])
+
+
 def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_data, overwrite=False, complevel=0, compression=None, real_info_processor=None):
     """
     Writes a single time-series netCDF file for one primary variable.
@@ -95,11 +144,10 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
       file passes the integrity check it is returned immediately (skipped);
       otherwise the corrupt file is deleted and recreated.
 
-    The primary variable is written with adaptive chunksizes: files smaller than
-    4 MiB are stored contiguously; larger files are chunked along the time axis
-    to keep each chunk near 4 MiB.  Secondary variables are written with their
-    full shape as chunk sizes.  The global attributes are stamped with a
-    ``gents_version`` entry on completion.
+    Primary variables use a time chunk of one to support snapshot-by-snapshot
+    real-information processing. Secondary variables use their full shape as
+    chunk sizes. The global attributes are stamped with a ``gents_version``
+    entry on completion.
 
     :param agg_hf_ds: Open :class:`~gents.mhfdataset.MHFDataset` providing
         aggregated data for the history file group.
@@ -155,7 +203,7 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                 time_chunk_size = max(1, 4*(1024**2) // (np.prod(var_shape[1:]) * var_dtype.itemsize))
                 chunksizes = [time_chunk_size] + var_shape[1:]
 
-            # XXX: temporary hack as real info needs to process data on a snapshot basis
+            # Real-information processing operates on one snapshot at a time.
             chunksizes[0] = 1
 
             var_data = ts_ds.createVariable(primary_var,
@@ -202,50 +250,10 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
                     quality_rows.append(real_info_processor.quality_snapshot())
 
             bits_shaved = np.asarray(bits_shaved, dtype=np.int32)
-            bits_shaved_dim_names = ("bits_shaved_time","levels")
-            bits_shaved_dims = bits_shaved.shape
-            for index, dim in enumerate(bits_shaved_dim_names):
-                if dim not in ts_ds.dimensions:
-                    ts_ds.createDimension(dim, bits_shaved_dims[index])
-            bits_shaved_data = ts_ds.createVariable("bits_shaved",
-                                                    np.int32,
-                                                    bits_shaved_dim_names,
-                                                    complevel=complevel,
-                                                    compression=compression)
-            bits_shaved_data[:] = bits_shaved
-            if quality_rows:
-                backoff = real_info_processor.cap_policy == 'dssim_backoff'
-                diagnostics = [
-                    ("ri_recommended_bits", "i4", "RI count before DSSIM fallback; -1 when selection is bypassed"),
-                    ("dssim_candidate", "f8", "Initial RI candidate score; NaN when not evaluated" if backoff else
-                     "Above-cap candidate score; NaN when not evaluated"),
-                    ("shave_decision", "i1", "DSSIM selection decision"),
-                ]
-                if backoff:
-                    diagnostics.extend([
-                        ("dssim_final", "f8", "Verified DSSIM score of the written level; NaN when not scored"),
-                        ("dssim_evaluations", "i4", "DSSIM calls including initial, zero and binary-search trials"),
-                    ])
-                for name, dtype, description in diagnostics:
-                    options = {"fill_value": np.nan} if dtype == "f8" else {}
-                    diagnostic = ts_ds.createVariable(name, dtype, bits_shaved_dim_names,
-                        complevel=complevel, compression=compression, **options)
-                    diagnostic[:] = np.stack([row[name] for row in quality_rows])
-                    diagnostic.setncattr("long_name", description)
-                    if name == "shave_decision":
-                        diagnostic.setncattr("flag_values", np.array(list(QUALITY_DECISIONS.values()), dtype=np.int8))
-                        diagnostic.setncattr("flag_meanings", " ".join(QUALITY_DECISIONS))
-                var_data.setncattr("cap_policy", real_info_processor.cap_policy)
-                var_data.setncattr("dssim_threshold", real_info_processor.dssim_threshold)
-                var_data.setncattr("dssim_unscorable", real_info_processor.dssim_unscorable)
-                var_data.setncattr("dssim_pass_rule", "finite score greater than or equal to threshold" if backoff
-                                  else "finite score strictly greater than threshold")
-                var_data.setncattr("max_shave_bits_role", "ignored_RI_recommendation_is_search_upper_bound" if backoff
-                                  else "fallback_when_above_cap_candidate_fails")
-            timing = real_info_processor.timing_summary(primary_var)
-            var_data.setncattr("gents_shave_timing", json.dumps(timing, sort_keys=True))
-            if timing.get("max_shave_bits") is not None:
-                var_data.setncattr("max_shave_bits", timing["max_shave_bits"])
+            _write_real_information_diagnostics(
+                ts_ds, var_data, primary_var, bits_shaved, quality_rows,
+                real_info_processor, complevel, compression
+            )
 
         for secondary_var in secondary_vars_data:
             var_shape = agg_hf_ds.get_var_data_shape(secondary_var)
