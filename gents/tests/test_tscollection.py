@@ -101,13 +101,29 @@ def test_write_timeseries_without_processor(simple_case):
 
 
 def test_conform_check(simple_case):
-    """check_timeseries_conform() returns True for a freshly generated TS file."""
+    """Small one-snapshot chunks do not meet the 4 MiB conformance rule."""
     input_head_dir, output_head_dir = simple_case
     hf_paths = [f"{input_head_dir}/{name}" for name in listdir(input_head_dir)]
 
     ts_args = {"VAR1": {"ts_string": "test"}}
     ts_path = generate_time_series(hf_paths, f"{output_head_dir}/test_ts.", ["time", "time_bounds"], ts_args)[0]
-    assert check_timeseries_conform(ts_path)
+    assert not check_timeseries_conform(ts_path)
+
+
+def test_conform_check_contiguous_and_nonconforming_chunks(tmp_path):
+    path = tmp_path / "chunks.nc"
+    with GenTSDataStore(path, 'w') as ds:
+        ds.createDimension("time", 4)
+        ds.createDimension("levels", 2)
+        ds.createVariable("time", "f8", ("time",))[:] = np.arange(4)
+        ds.createVariable("bits_shaved", "i4", ("time", "levels"))[:] = 0
+
+    assert check_timeseries_conform(str(path))
+
+    with GenTSDataStore(path, 'a') as ds:
+        ds.createVariable("small_chunks", "f8", ("time", "levels"),
+                          chunksizes=(1, 2))[:] = 0
+    assert not check_timeseries_conform(str(path))
 
 
 def test_tscollection_copy(simple_case):

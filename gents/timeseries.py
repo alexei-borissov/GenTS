@@ -55,9 +55,10 @@ def check_timeseries_conform(ts_path: str):
 
     A conforming file satisfies:
 
-    - The ``time`` variable is stored contiguously (chunk sizes equal shape).
-    - Every multi-dimensional variable is either stored contiguously, or its
-      per-time-step chunk occupies at least 4 MiB.
+    - The ``time`` variable is contiguous or has chunk sizes equal to its shape.
+    - Other variables are contiguous, have chunks equal to their full shape,
+      or have a time dimension and chunks that would reach at least 4 MiB if
+      their first chunk dimension were increased by one.
 
     :param ts_path: Path to the time-series netCDF file to inspect.
     :type ts_path: str
@@ -66,16 +67,18 @@ def check_timeseries_conform(ts_path: str):
     :rtype: bool
     """
     with GenTSDataStore(ts_path, mode="r") as ts_ds:
-        if list(ts_ds["time"].chunking()) != list(ts_ds["time"].shape):
+        time_chunking = ts_ds["time"].chunking()
+        if time_chunking != "contiguous" and list(time_chunking) != list(ts_ds["time"].shape):
             return False
         for variable in ts_ds.variables:
-            if list(ts_ds[variable].chunking()) == list(ts_ds[variable].shape):
+            chunking = ts_ds[variable].chunking()
+            if chunking == "contiguous" or list(chunking) == list(ts_ds[variable].shape):
                 continue
                 
             if "time" not in ts_ds[variable].dimensions or len(ts_ds[variable].shape) == 1:
                 return False
             else:
-                chunking = list(ts_ds[variable].chunking())
+                chunking = list(chunking)
                 chunking[0] += 1
                 bumped_size = np.prod(chunking)*ts_ds[variable].dtype.itemsize
                 if bumped_size < 4*(1024**2):
