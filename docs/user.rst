@@ -179,6 +179,10 @@ Once an ``HFCollection`` has been created and configured, a ``TSCollection`` may
 
 Metadata for ``hf_collection`` will automatically be pulled if not done so already. Note that the ``num_processes`` argument allows the user to parallelize time series generation across multiple cores. This is an I/O heavy process due to fully reading and writing netCDF files, so there is a limit to how strongly it scales with the number of cores allocated (scaling depends on the file system and networking). In general, scaling is much weaker than the metadata reads with ``HFCollection``. Similar to ``HFCollection``, inclusive and exclusive operations may be applied over the history file paths, but ``TSCollection`` adds variable-level filtering to singular path globs (whereas ``HFCollection`` didn't allow for per-variable filtering but could handle multiple path globs):
 
+Output filenames use time coordinates from the first input file in each group.
+If that file contains one time value, the filename uses that value in
+``YYYYMMDDHH`` format; it does not describe the full group's time range.
+
 .. code-block:: python
 
     ts_tmax_only = ts_collection.include(path_glob="*", var_glob="TMAX")

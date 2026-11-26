@@ -32,12 +32,7 @@ def run_config(args):
     hf_collection = hf_collection.include(include_patterns).exclude(exclude_patterns)
     hf_collection = hf_collection.slice_groups(slice_size_years=args.slice)
     ts_collection = TSCollection(hf_collection, args.outputdir, num_processes=args.tscores)
-    ts_collection = ts_collection.apply_path_swap("/hist/", "/proc/tseries/").append_timestep_dirs()
-
-    if args.align_method != "midpoint":
-        ts_collection = ts_collection.update_ts_orders(
-            time_alignment_method=args.align_method
-        )
+    ts_collection = ts_collection.apply_path_swap("/hist/", "/proc/tseries/")
 
     if args.overwrite:
         ts_collection = ts_collection.apply_overwrite("*")

@@ -6,6 +6,7 @@ from os.path import isfile, getsize, isdir
 from os import listdir, remove, makedirs
 from shutil import rmtree
 from cftime import num2date
+from datetime import datetime, timedelta
 import warnings
 
 
@@ -257,39 +258,16 @@ def test_ts_collection_path_swapping(structured_case):
             assert len(listdir(f"{output_head_dir}/{top_dir}/{sub_dir}")) == STRUCTURED_NUM_VARS
 
 
-def test_ts_collection_append_timestep_dirs(mixed_timestep_case):
-    """append_timestep_dirs() creates hour_1, day_1, month_1, and year_1 subdirectories for mixed-frequency inputs."""
-    input_head_dir, output_head_dir = mixed_timestep_case
-    hf_collection = HFCollection(input_head_dir)
-    ts_collection = TSCollection(hf_collection, output_head_dir)
-
-    ts_collection.append_timestep_dirs().execute()
-    
-    assert isdir(f"{output_head_dir}/hour_1")
-    assert isdir(f"{output_head_dir}/day_1")
-    assert isdir(f"{output_head_dir}/month_1")
-    assert isdir(f"{output_head_dir}/year_1")
-
-    assert len(listdir(f"{output_head_dir}/hour_1")) == SIMPLE_NUM_VARS
-    assert len(listdir(f"{output_head_dir}/day_1")) == SIMPLE_NUM_VARS
-    assert len(listdir(f"{output_head_dir}/month_1")) == SIMPLE_NUM_VARS
-    assert len(listdir(f"{output_head_dir}/year_1")) == SIMPLE_NUM_VARS
-
-
-def compare_timestr(hf_collection, ts_paths, timestep, time_format):
+def compare_timestr(hf_collection, ts_paths):
     with GenTSDataStore(list(hf_collection)[0], 'r') as hf_ds:
         units = hf_ds["time"].units
         calendar = hf_ds["time"].calendar
         start_time = hf_ds["time"][:][0]
 
     start_date = num2date(start_time, units=units, calendar=calendar)
-    end_date = num2date(start_time+timestep*(len(hf_collection)-1), units=units, calendar=calendar)
-
     for path in ts_paths:
         time_str = path.split(".")[-2]
-        assert "-" in time_str
-        assert len(time_str.split("-")) == 2
-        assert time_str == f"{start_date.strftime(time_format)}-{end_date.strftime(time_format)}"
+        assert time_str == start_date.strftime("%Y%m%d%H")
 
 
 def test_simple_3hourly_case_timestr(simple_3hourly_case):
@@ -298,7 +276,7 @@ def test_simple_3hourly_case_timestr(simple_3hourly_case):
     hf_collection = HFCollection(input_head_dir)
     ts_collection = TSCollection(hf_collection, output_head_dir)
     ts_paths = ts_collection.execute()
-    compare_timestr(hf_collection, ts_paths, 3/24, "%Y%m%d%H")
+    compare_timestr(hf_collection, ts_paths)
 
 
 def test_simple_6hourly_case_timestr(simple_6hourly_case):
@@ -307,52 +285,63 @@ def test_simple_6hourly_case_timestr(simple_6hourly_case):
     hf_collection = HFCollection(input_head_dir)
     ts_collection = TSCollection(hf_collection, output_head_dir)
     ts_paths = ts_collection.execute()
-    compare_timestr(hf_collection, ts_paths, 6/24, "%Y%m%d%H")
+    compare_timestr(hf_collection, ts_paths)
 
 
 def test_simple_daily_case_timestr(simple_daily_case):
-    """Daily TS filenames use the ``%Y%m%d`` timestamp format."""
+    """A single-timestep input file uses an hourly-format filename."""
     input_head_dir, output_head_dir = simple_daily_case
     hf_collection = HFCollection(input_head_dir)
     ts_collection = TSCollection(hf_collection, output_head_dir)
     ts_paths = ts_collection.execute()
-    compare_timestr(hf_collection, ts_paths, 1, "%Y%m%d")
+    compare_timestr(hf_collection, ts_paths)
 
 
 def test_simple_monthly_case_timestr(simple_monthly_case):
-    """Monthly TS filenames use the ``%Y%m`` timestamp format."""
+    """A single-timestep input file uses an hourly-format filename."""
     input_head_dir, output_head_dir = simple_monthly_case
     hf_collection = HFCollection(input_head_dir)
     ts_collection = TSCollection(hf_collection, output_head_dir)
     ts_paths = ts_collection.execute()
-    compare_timestr(hf_collection, ts_paths, 30, "%Y%m")
+    compare_timestr(hf_collection, ts_paths)
 
 
 def test_simple_yearly_case_timestr(simple_yearly_case):
-    """Yearly TS filenames use the ``%Y`` timestamp format."""
+    """A single-timestep input file uses an hourly-format filename."""
     input_head_dir, output_head_dir = simple_yearly_case
     hf_collection = HFCollection(input_head_dir)
     ts_collection = TSCollection(hf_collection, output_head_dir)
     ts_paths = ts_collection.execute()
-    compare_timestr(hf_collection, ts_paths, 365, "%Y")
+    compare_timestr(hf_collection, ts_paths)
 
 
-def test_simple_6hourly_case_timestr_dir(simple_6hourly_case):
-    """append_timestep_dirs() creates an ``hour_6`` subdirectory for 6-hourly inputs."""
-    input_head_dir, output_head_dir = simple_6hourly_case
-    hf_collection = HFCollection(input_head_dir)
-    ts_collection = TSCollection(hf_collection, output_head_dir).append_timestep_dirs()
-    ts_paths = ts_collection.execute()
-    assert "hour_6" in listdir(output_head_dir)
+@pytest.mark.parametrize(("time_vals", "expected"), [
+    ([15], "1850011600"),
+    ([1, 2, 3], "185001-185001"),
+])
+def test_filename_from_single_history_file(tmp_path, time_vals, expected):
+    history = tmp_path / "history"
+    output = tmp_path / "output"
+    history.mkdir()
+    generate_history_file(history / "test.hf.000.nc", time_vals,
+                          [[value - .5, value + .5] for value in time_vals], num_vars=1)
+    paths = TSCollection(HFCollection(history), output).execute(raise_errors=True)
+    assert len(paths) == 1
+    assert paths[0].split(".")[-2] == expected
+    with GenTSDataStore(paths[0], 'r') as ds:
+        assert ds["VAR0"].shape[0] == len(time_vals)
 
 
-def test_simple_3hourly_case_timestr_dir(simple_3hourly_case):
-    """append_timestep_dirs() creates an ``hour_3`` subdirectory for 3-hourly inputs."""
-    input_head_dir, output_head_dir = simple_3hourly_case
-    hf_collection = HFCollection(input_head_dir)
-    ts_collection = TSCollection(hf_collection, output_head_dir).append_timestep_dirs()
-    ts_paths = ts_collection.execute()
-    assert "hour_3" in listdir(output_head_dir)
+@pytest.mark.parametrize(("delta", "expected"), [
+    (timedelta(seconds=30), "18500101000000-18500101000030"),
+    (timedelta(minutes=30), "1850010100-1850010100"),
+    (timedelta(hours=3), "18500101-18500101"),
+    (timedelta(days=1), "185001-185001"),
+    (timedelta(days=30), "1850-1850"),
+])
+def test_timestamp_format_matches_main(delta, expected):
+    start = datetime(1850, 1, 1)
+    assert get_timestamp_str([start + delta, start]) == expected
 
 
 def test_chunking(large_file_for_chunking_case):
@@ -375,77 +364,3 @@ def test_dask_deprecation_warning(simple_case):
 
     with pytest.warns(DeprecationWarning):
         ts_collection = TSCollection(hf_collection, output_head_dir, dask_client=True)
-
-
-def test_strfrmt_kwargs(simple_case):
-    """Test various inputs to TSCollection ``strfrmt_kwargs``."""
-    input_head_dir, output_head_dir = simple_case
-    hf_collection = HFCollection(input_head_dir)
-    ts_collection = TSCollection(hf_collection, output_head_dir)
-
-    for order in ts_collection:
-        assert order["ts_string"] == "185001-185401"
-    
-    ts_collection = ts_collection.update_ts_orders(
-        strfrmt_kwargs={"monthly_format": "%Y%m%d%H"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "1850011600-1854011600"
-
-    ts_collection = ts_collection.update_ts_orders(
-        strfrmt_kwargs={"monthly_format": "%Y"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "1850-1854"
-
-    ts_collection = ts_collection.update_ts_orders(
-        strfrmt_kwargs={"daily_format": "%Y%m%d%H"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "185001-185401"
-
-    ts_collection = ts_collection.update_ts_orders(
-        strfrmt_kwargs={"yearly_format": "%Y%m%d%H"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "185001-185401"
-
-
-def test_time_alignment_kwargs(simple_case):
-    """Test various inputs to TSCollection ``time_alignment_method``."""
-    input_head_dir, output_head_dir = simple_case
-    hf_collection = HFCollection(input_head_dir)
-    ts_collection = TSCollection(hf_collection, output_head_dir)
-
-    with pytest.raises(ValueError):
-        ts_collection = ts_collection.update_ts_orders(
-            time_alignment_method=None
-        )
-
-    ts_collection = ts_collection.update_ts_orders(
-        time_alignment_method="direct_time",
-        strfrmt_kwargs={"monthly_format": "%Y%m%d"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "18500116-18540116"
-
-    ts_collection = ts_collection.update_ts_orders(
-        time_alignment_method="midpoint",
-        strfrmt_kwargs={"monthly_format": "%Y%m%d"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "18500116-18540116"
-
-    ts_collection = ts_collection.update_ts_orders(
-        time_alignment_method="start_bound",
-        strfrmt_kwargs={"monthly_format": "%Y%m%d"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "18500101-18540101"
-
-    ts_collection = ts_collection.update_ts_orders(
-        time_alignment_method="end_bound",
-        strfrmt_kwargs={"monthly_format": "%Y%m%d"}
-    )
-    for order in ts_collection:
-        assert order["ts_string"] == "18500201-18540201"

@@ -355,42 +355,29 @@ def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, re
     return {"paths": ts_paths, "timings": timings} if return_timings else ts_paths
 
 
-def get_timestamp_format(dt, subhour_format="%Y%m%d%H%M%S", hourly_format="%Y%m%d%H", daily_format="%Y%m%d", monthly_format="%Y%m", yearly_format="%Y"):
-    """
-    Returns a ``strftime`` format string appropriate for a given time-step duration.
+def get_timestamp_str(times):
+    """Format the time values from the first history file, as on main."""
+    times = np.sort(np.atleast_1d(times))
+    if len(times) == 1:
+        return times[0].strftime("%Y%m%d%H")
 
-    :param dt: Duration of a single model time step.
-    :type dt: datetime.timedelta
-    :param subhour_format: Format string for sub-minute time steps. Defaults to ``'%Y%m%d%H%M%S'``.
-    :type subhour_format: str
-    :param hourly_format: Format string for hour-level time steps (< 24 h). Defaults to ``'%Y%m%d%H'``.
-    :type hourly_format: str
-    :param daily_format: Format string for day-level time steps (< 28 days). Defaults to ``'%Y%m%d'``.
-    :type daily_format: str
-    :param monthly_format: Format string for month-level time steps (< 12 months). Defaults to ``'%Y%m'``.
-    :type monthly_format: str
-    :param yearly_format: Format string for year-level time steps. Defaults to ``'%Y'``.
-    :type yearly_format: str
-    :returns: ``strftime``-compatible format string.
-    :rtype: str
-    """
+    dt = times[1] - times[0]
     minutes = dt.total_seconds() / 60
     hours = minutes / 60
     days = hours / 24
     months = days / 30
 
     if minutes < 1:
-        time_format = subhour_format
-    elif 0 < hours < 24:
-        time_format = hourly_format
-    elif 0 < days < 28:
-        time_format = daily_format
-    elif 0 < months < 12:
-        time_format = monthly_format
+        time_format = "%Y%m%d%H%M%S"
+    elif hours < 1:
+        time_format = "%Y%m%d%H"
+    elif days < 1:
+        time_format = "%Y%m%d"
+    elif months < 1:
+        time_format = "%Y%m"
     else:
-        time_format = yearly_format
-    
-    return time_format
+        time_format = "%Y"
+    return f"{times[0].strftime(time_format)}-{times[-1].strftime(time_format)}"
 
 
 class TSCollection:
@@ -415,11 +402,8 @@ class TSCollection:
            :meth:`~gents.hfcollection.HFCollection.sort_along_time`.
         2. Iterating over groups, reading primary/secondary variable lists from
            the first file's metadata.
-        3. Selecting a timestamp format via :func:`get_timestamp_format` based on
-           the group's time-step delta.
-        4. Forming a ``start_time-end_time`` string from all CFTime values in the
-           group.
-        5. Appending one order dict per primary variable (or an ``'auxiliary'``
+        3. Formatting the first input file's time values for the filename.
+        4. Appending one order dict per primary variable (or an ``'auxiliary'``
            order when there are no primary variables).
 
         :param hf_collection: History file collection to derive time-series from.
@@ -493,35 +477,14 @@ class TSCollection:
         """
         return self.__output_dir
 
-    def update_ts_orders(self, strfrmt_kwargs={}, time_alignment_method="midpoint"):
+    def update_ts_orders(self):
         """
         Rebuilds the time-series order list and returns a new ``TSCollection``.
 
-        Re-derives one order per primary variable per history file group, applying
-        ``strfrmt_kwargs`` to override individual timestamp format strings and
-        ``time_alignment_method`` to control which point within each time bound is
-        used when computing ``start_time`` / ``end_time`` for the output filename.
-
-        Time alignment methods:
-
-        - ``'midpoint'`` *(default)*: midpoint of the first time bound.
-        - ``'direct_time'``: raw ``time`` coordinate values (ignores bounds).
-        - ``'start_bound'``: lower edge of the first time bound.
-        - ``'end_bound'``: upper edge of the first time bound.
-
-        :param strfrmt_kwargs: Format-string overrides forwarded to
-            :func:`get_timestamp_format` (e.g. ``{'monthly_format': '%Y%m%d'}``).
-            Defaults to ``{}``.
-        :type strfrmt_kwargs: dict
-        :param time_alignment_method: Method used to select the representative
-            time value from each file's time bounds. Must be one of
-            ``'midpoint'``, ``'direct_time'``, ``'start_bound'``, or
-            ``'end_bound'``. Defaults to ``'midpoint'``.
-        :type time_alignment_method: str
+        Re-derives one order per primary variable per history file group, using
+        the first file's time coordinate for the output filename.
         :returns: A new ``TSCollection`` with the rebuilt order list.
         :rtype: TSCollection
-        :raises ValueError: If ``time_alignment_method`` is not one of the
-            accepted values.
         """
         self.__hf_collection.check_pulled()
         orders = []
@@ -541,28 +504,7 @@ class TSCollection:
                 primary_vars = list(dict.fromkeys(
                     name for path in hf_paths
                     for name in self.__hf_collection[path].get_primary_variables()))
-            time_format = get_timestamp_format(self.__hf_collection.get_timestep_delta(hf_paths[0]), **strfrmt_kwargs)
-            
-            times = []
-            for path in hf_paths:
-                time_bnds = self.__hf_collection[path].get_cftime_bounds()
-                if time_alignment_method == "direct_time" or time_bnds is None:
-                    time = self.__hf_collection[path].get_cftimes()
-                elif time_alignment_method == "midpoint":
-                    time = [time_bnds[0][0] + (time_bnds[0][1] - time_bnds[0][0]) / 2]
-                elif time_alignment_method == "start_bound":
-                    time = [time_bnds[0][0]]
-                elif time_alignment_method == "end_bound":
-                    time = [time_bnds[0][1]]
-                else:
-                    raise ValueError(f"'{time_alignment_method}' is an invalid time-alignment method. Valid methods are ['direct_time', 'midpoint', 'start_bound', 'end_bound']")
-
-                times.append(time)
-            times = np.concatenate(times)
-            start_time = min(times)
-            end_time = max(times)
-
-            timestamp_str = f"{start_time.strftime(time_format)}-{end_time.strftime(time_format)}"
+            timestamp_str = get_timestamp_str(self.__hf_collection[hf_paths[0]].get_cftimes())
 
             if len(primary_vars) > 0:
                 for var in primary_vars:
@@ -788,48 +730,6 @@ class TSCollection:
         :rtype: TSCollection
         """
         return self.add_args(path_glob=path_glob, var_glob=var_glob, overwrite=True)
-
-    def append_timestep_dirs(self, var_glob="*"):
-        """
-        Inserts a time-step frequency subdirectory into each matching order's output path.
-
-        Determines the frequency label from the group's timestep delta:
-        ``'hour_N'``, ``'day_N'``, ``'month_N'``, or ``'year_N'``.  The label is
-        inserted as a new directory level immediately before the filename in the
-        output path template, organising outputs by observation frequency.
-
-        :param var_glob: ``fnmatch`` glob applied to primary variable names.
-            Defaults to ``'*'``.
-        :type var_glob: str
-        :returns: New ``TSCollection`` with updated output path templates.
-        :rtype: TSCollection
-        """
-        new_orders = []
-        for order_dict in copy.deepcopy(self.__orders):
-            if fnmatch.fnmatch(order_dict["primary_var"], var_glob):
-                dt = self.__hf_collection.get_timestep_delta(order_dict["hf_paths"][0])
-
-                if dt is None:
-                    timestep_label = "unsorted"
-                else:
-                    hours = np.rint(dt.total_seconds() / 60.0 / 60.0)
-                    days = np.rint(hours / 24.0)
-                    months = np.rint(days / 30)
-                    years = np.rint(months / 12)
-                    if hours < 24:
-                        timestep_label = f"hour_{int(hours)}"
-                    elif days < 28:
-                        timestep_label = f"day_{int(days)}"
-                    elif months < 12:
-                        timestep_label = f"month_{int(months)}"
-                    else:
-                        timestep_label = f"year_{int(years)}"
-
-                template = Path(order_dict["ts_path_template"])
-                order_dict["ts_path_template"] = str(template.parent) + f"/{timestep_label}/" + template.name
-
-                new_orders.append(order_dict)
-        return self.copy(ts_orders=new_orders)
 
     def remove_overwrite(self, path_glob, var_glob="*"):
         """

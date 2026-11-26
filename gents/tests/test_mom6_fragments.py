@@ -2,7 +2,6 @@
 
 from pathlib import Path
 from concurrent.futures import Future
-from datetime import timedelta
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -64,8 +63,7 @@ class MOM6FragmentTests(unittest.TestCase):
     def collection(self, paths, groups):
         metadata = {path: get_meta_from_path(path) for path in paths}
         history = HFCollection(str(self.root), meta_map=metadata,
-                               hf_groups=merge_fragmented_groups(groups, metadata),
-                               step_map={path: timedelta(days=30) for path in paths})
+                               hf_groups=merge_fragmented_groups(groups, metadata))
         return TSCollection(history, str(self.root / 'output'))
 
     @staticmethod

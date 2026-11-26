@@ -494,7 +494,7 @@ class HFCollection:
     new ``HFCollection`` instances, preserving an immutable-style fluent API.
     """
 
-    def __init__(self, hf_dir, num_processes=1, meta_map=None, hf_groups=None, step_map=None, hf_glob_pattern="*.nc*", dask_client=None):
+    def __init__(self, hf_dir, num_processes=1, meta_map=None, hf_groups=None, hf_glob_pattern="*.nc*", dask_client=None):
         """
         Initialises the collection by discovering history files under ``hf_dir``.
 
@@ -514,9 +514,6 @@ class HFCollection:
         :type meta_map: dict or None
         :param hf_groups: Pre-computed group dictionary. Defaults to ``None``.
         :type hf_groups: dict or None
-        :param step_map: Pre-computed ``{path: timedelta}`` timestep delta map.
-            Defaults to ``None``.
-        :type step_map: dict or None
         :param hf_glob_pattern: ``fnmatch`` pattern used when searching for files.
             Defaults to ``'*.nc*'``.
         :type hf_glob_pattern: str
@@ -544,8 +541,6 @@ class HFCollection:
         if meta_map is None and hf_groups is None:
             logger.info(f"Initialized HFCollection at '{hf_dir}'")
             logger.info(f"{len(self.__raw_paths)} netCDF files found.")
-
-        self.__hf_to_timestep_delta_map = step_map
 
     def __getitem__(self, key):
         return self.__hf_to_meta_map[key]
@@ -581,20 +576,6 @@ class HFCollection:
                 return False
         return True
 
-    def get_timestep_delta(self, hf_path):
-        """
-        Returns the pre-computed time-step duration for a given history file.
-
-        Triggers :meth:`pull_metadata` if metadata has not yet been loaded.
-
-        :param hf_path: Path to the history file.
-        :type hf_path: pathlib.Path
-        :returns: Duration of one time step as a ``cftime`` timedelta object.
-        :rtype: datetime.timedelta
-        """
-        self.check_pulled()
-        return self.__hf_to_timestep_delta_map[hf_path]
-
     def get_input_dir(self):
         """
         Returns the head directory this collection was initialised from.
@@ -611,7 +592,7 @@ class HFCollection:
         if not self.is_pulled():
             self.pull_metadata()
 
-    def copy(self, num_processes=None, meta_map=None, hf_groups=None, step_map=None):
+    def copy(self, num_processes=None, meta_map=None, hf_groups=None):
         """
         Creates a new ``HFCollection`` derived from this one with optional overrides.
 
@@ -627,9 +608,6 @@ class HFCollection:
         :param hf_groups: Group dictionary to assign to the copy. Defaults to
             the current groups.
         :type hf_groups: dict or None
-        :param step_map: Timestep delta map to assign to the copy. Defaults to
-            the current map.
-        :type step_map: dict or None
         :returns: New ``HFCollection`` instance.
         :rtype: HFCollection
         """
@@ -639,9 +617,7 @@ class HFCollection:
             meta_map = self.__hf_to_meta_map
         if hf_groups is None and self.is_pulled():
             hf_groups = self.get_groups()
-        if step_map is None:
-            step_map = self.__hf_to_timestep_delta_map
-        return HFCollection(self.__hf_dir, num_processes=num_processes, meta_map=meta_map, hf_groups=hf_groups, step_map=step_map)
+        return HFCollection(self.__hf_dir, num_processes=num_processes, meta_map=meta_map, hf_groups=hf_groups)
 
     def sort_along_time(self):
         """
@@ -664,9 +640,7 @@ class HFCollection:
 
         Submits :func:`~gents.meta.get_meta_from_path` calls to a
         ``ProcessPoolExecutor`` worker pool and populates the internal metadata
-        map with the results.  After loading, computes the timestep delta for each
-        group by sorting all CFTime values and taking the interval between the last
-        two steps.
+        map with the results.
 
         :param check_valid: If ``True`` (default), calls :meth:`check_validity`
             after loading to remove files with incomplete or invalid metadata.
@@ -699,25 +673,6 @@ class HFCollection:
         else:
             logger.warning(f"Skipping metadata validation may result in errors due to missing attributes or coordinate data.")
         logger.info(f"Metadata pulled.")
-
-        if self.__hf_to_timestep_delta_map is None:
-            self.__hf_to_timestep_delta_map = {}
-            for group in self.get_groups():
-                times = []
-                for path in self.get_groups()[group]:
-                    cftimes = self.__hf_to_meta_map[path].get_cftimes()
-                    if isinstance(cftimes, (list, np.ndarray)):
-                        for ts in cftimes:
-                            times.append(ts)
-                    else:
-                        times.append(cftimes)
-                # Multiple spatial tiles repeat the same timestamp; those are
-                # one snapshot, not a zero-duration temporal interval.
-                times = np.unique(times)
-                if len(times) < 2:
-                    raise ValueError(f"Expected time array of size 2 or greater, got {len(times)} for group with paths: {self.get_groups()[group]}")
-                for path in self.get_groups()[group]:
-                    self.__hf_to_timestep_delta_map[path] = times[-1] - times[-2]
 
     def check_validity(self):
         """
