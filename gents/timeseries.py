@@ -930,6 +930,7 @@ class TSCollection:
 
         with ProcessPoolExecutor(max_workers=self.__num_processes) as executor:
             futures = {executor.submit(generate_time_series, return_timings=True, **args): args for args in optimized_orders}
+            #prog_bar = ProgressBar(total=len(futures), label="Generating Timeseries")
             for future in as_completed(futures):
                 try:
                     results.append(future.result())
@@ -938,6 +939,9 @@ class TSCollection:
                     logger.warning(f"Failed to generate time series for {path}: {exc}", exc_info=True)
                     if raise_errors:
                         raise
+                #finally:
+                    # XXX: do we need to add the real_info_processor to the arguments list when generating timeseries? It was here before, but maybe needs to go elsewhere.
+                    # prog_bar.step()
         
         output_paths = []
         self.generation_timings = []
