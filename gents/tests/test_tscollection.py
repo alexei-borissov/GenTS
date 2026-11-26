@@ -46,6 +46,7 @@ def test_generate_time_series(simple_case):
 
     with GenTSDataStore(ts_path, 'r') as ts_ds:
         assert ts_ds["time"][:].size == len(hf_paths)
+        assert np.all(ts_ds["bits_shaved"][:] == 0)
         
         for index in range(len(hf_paths)):
             with GenTSDataStore(hf_paths[index], 'r') as hf_ds:
@@ -58,11 +59,19 @@ def test_generate_time_series(simple_case):
     ts_args[var_name]["complevel"] = 9
     ts_args[var_name]["compression"] = "zlib"
     ts_args[var_name]["overwrite"] = True
-    ts_path = generate_time_series(hf_paths, f"{output_head_dir}/test_ts.", ["time", "time_bounds"], ts_args)[0]
+    result = generate_time_series(hf_paths, f"{output_head_dir}/test_ts.",
+                                  ["time", "time_bounds"], ts_args, None, return_timings=True)
+    ts_path = result["paths"][0]
 
     assert getsize(ts_path) < original_size
     assert len(listdir(output_head_dir)) == 1
     assert check_timeseries_integrity(ts_path)
+    assert result["timings"][0]["status"] == "computed"
+    with GenTSDataStore(ts_path, 'r') as ts_ds:
+        assert np.all(ts_ds["bits_shaved"][:] == 0)
+        for index in range(len(hf_paths)):
+            with GenTSDataStore(hf_paths[index], 'r') as hf_ds:
+                np.testing.assert_array_equal(ts_ds[var_name][index], hf_ds[var_name][:].squeeze(axis=0))
 
 
 def test_integrity_check(simple_case):
@@ -75,6 +84,20 @@ def test_integrity_check(simple_case):
     assert check_timeseries_integrity(ts_path)
     for path in hf_paths:
         assert not check_timeseries_integrity(path)
+
+
+def test_write_timeseries_without_processor(simple_case):
+    input_head_dir, output_head_dir = simple_case
+    hf_paths = sorted(input_head_dir.iterdir())[:2]
+    with MHFDataset(hf_paths) as agg_hf_ds:
+        expected = agg_hf_ds.get_var_vals("VAR1")
+        secondary = {name: agg_hf_ds.get_var_vals(name) for name in ("time", "time_bounds")}
+        ts_path = write_timeseries_file(agg_hf_ds, str(output_head_dir / "direct.nc"),
+                                        "VAR1", secondary, real_info_processor=None)
+
+    with GenTSDataStore(ts_path, 'r') as ts_ds:
+        np.testing.assert_array_equal(ts_ds["VAR1"][:], expected)
+        assert np.all(ts_ds["bits_shaved"][:] == 0)
 
 
 def test_conform_check(simple_case):

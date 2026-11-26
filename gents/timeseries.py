@@ -169,12 +169,16 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
     :param compression: netCDF4 compression algorithm (e.g. ``'zlib'``).
         Defaults to ``None``.
     :type compression: str or None
+    :param real_info_processor: Processor used for bit shaving and diagnostics.
+        If ``None``, data is written unchanged using the default processor.
+    :type real_info_processor: RealInfoProcessor or None
     :returns: Path to the written (or skipped) output file.
     :rtype: str
     """
     global_attrs = agg_hf_ds.get_global_attrs()
-    if real_info_processor is not None:
-        real_info_processor.reset_output_state()
+    if real_info_processor is None:
+        real_info_processor = RealInfoProcessor()
+    real_info_processor.reset_output_state()
 
     if overwrite and isfile(ts_out_path):
         remove(ts_out_path)
@@ -284,7 +288,7 @@ def write_timeseries_file(agg_hf_ds, ts_out_path, primary_var, secondary_vars_da
     return ts_out_path
 
 
-def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, real_info_processor, return_timings=False):
+def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, real_info_processor=None, return_timings=False):
     """
     Generates time-series files for a group of history files.
 
@@ -305,6 +309,9 @@ def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, re
         keyword arguments for :func:`write_timeseries_file` (must include a
         ``'ts_string'`` key for the timestamp suffix).
     :type ts_args: dict
+    :param real_info_processor: Processor used for bit shaving and diagnostics.
+        If ``None``, data is written unchanged using the default processor.
+    :type real_info_processor: RealInfoProcessor or None
     :returns: List of paths to the generated time-series files.
     :rtype: list[str]
 
@@ -313,6 +320,8 @@ def generate_time_series(hf_paths, ts_path_template, secondary_vars, ts_args, re
     shaving call and its selection/DSSIM phases.
     The default retains the path-list interface for direct callers.
     """
+    if real_info_processor is None:
+        real_info_processor = RealInfoProcessor()
     ts_paths = []
     timings = []
     with MHFDataset(hf_paths) as agg_hf_ds:
